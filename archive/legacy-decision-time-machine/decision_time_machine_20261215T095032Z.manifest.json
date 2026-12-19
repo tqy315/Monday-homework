@@ -1,0 +1,73 @@
+{
+  "source_file": "D:\\vscode\\project\\agent-Monday\\decision-time-machine\\data\\decision_time_machine.sqlite3",
+  "backup_file": "D:\\vscode\\project\\agent-Monday\\city-quest\\archive\\legacy-decision-time-machine\\decision_time_machine_20261215T095032Z.sqlite3",
+  "created_at_utc": "2026-12-15T09:50:32.719616+00:00",
+  "backup_method": "Python sqlite3.Connection.backup",
+  "restore_test": "SQLite backup API restore to temporary database, integrity_check and table counts matched",
+  "source_integrity_check": "ok",
+  "backup_integrity_check": "ok",
+  "restore_integrity_check": "ok",
+  "table_counts": {
+    "branches": 106,
+    "postmortems": 3,
+    "simulations": 14,
+    "stress_tests": 3
+  },
+  "schema_objects_sha256": "4c3250a45189adcfa619a013ff6999b989aa3164f3a6a14dc1b5e6c3c52841ad",
+  "backup_sha256": "16d97e731f18dedb4d39e046a12ad758b479e431558251d3f204b48ca5682177",
+  "backup_size_bytes": 1953792,
+  "contains_simulation_text": true,
+  "sensitive_content_read": false,
+  "source_sha256_at_verification": "d836f793b45300fa220e07480f9b8f8b473d6f7a9c310d6a9ffbff896e8f8b6b",
+  "source_backup_schema_match": true,
+  "source_backup_table_counts_match": true,
+  "source_backup_logical_rows_match": true,
+  "table_verification": {
+    "branches": {
+      "columns": [
+        "id",
+        "simulation_id",
+        "parent_branch_id",
+        "depth",
+        "status",
+        "branch_json"
+      ],
+      "rows": 106,
+      "logical_sha256": "1f38795f6b20f4ad8d651cd75400525b19241b5d77b853d6a777a3f1b1cde5ae"
+    },
+    "postmortems": {
+      "columns": [
+        "id",
+        "simulation_id",
+        "created_at",
+        "result_json"
+      ],
+      "rows": 3,
+      "logical_sha256": "64b832d65b3f66d1373f82c0ce7d3baae9f49fceee1fea67839eb8af3f71bdc9"
+    },
+    "simulations": {
+      "columns": [
+        "id",
+        "created_at",
+        "title",
+        "decision_json",
+        "result_json"
+      ],
+      "rows": 14,
+      "logical_sha256": "153ae83cd373bfe0e7bba383cac10579bbfc0ea0a3f6a5743b68194a527d0f25"
+    },
+    "stress_tests": {
+      "columns": [
+        "id",
+        "simulation_id",
+        "created_at",
+        "parameters_json",
+        "result_json"
+      ],
+      "rows": 3,
+      "logical_sha256": "ff4e9320186245dbed10d73f90ea84694a9a53ef3ae3fd782b697f05690015f8"
+    }
+  },
+  "source_file_last_write_time": 1797323556.5095294,
+  "restore_logical_rows_match_source": true
+}
