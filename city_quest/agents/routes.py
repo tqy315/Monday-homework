@@ -8,6 +8,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
+from city_quest.db.models.exploration import ExplorationSession
 
 from city_quest.agents.schemas import AgentLoopChildResult, AgentLoopStatus, AgentTask
 from city_quest.domain.trip_planning import PlannedDayInput
@@ -20,12 +21,14 @@ from city_quest.domain.itinerary import (
     ItinerarySnapshot,
     ItineraryWorkflowResult,
     SelectionSource,
+    RouteSegmentSpec,
     StopSpec,
     VersionProposal,
 )
 from city_quest.providers.contracts import Coordinates, RouteRequest, RouteResponse
 from city_quest.providers.routing.base import RoutingProvider
 from city_quest.services.itineraries import ItineraryService
+from city_quest.services.exploration_catalog import ExplorationCatalogService
 from city_quest.services.route_planning import PlannedItinerary, RoutePlanningService
 from city_quest.skills.loader import SkillsLoader
 from city_quest.tools.registry import ToolDefinition, ToolExecutionContext, ToolRegistry
@@ -117,21 +120,30 @@ class RouteAgent:
             item for item in self.registry.execution_records
             if item.task_id == task_id and item.name == self.tool_name and item.status == "succeeded"
         ]
-        self._route_evidence_by_task[task_id] = [
-            {
+        reused_pairs = self.planner.reused_route_pairs_for_task(task_id)
+        record_index = 0
+        evidence = []
+        for index, leg in enumerate(planned.route_segments):
+            pair = (leg.from_place_id, leg.to_place_id)
+            retained = pair in reused_pairs
+            invocation_id = None
+            if not retained and record_index < len(records):
+                invocation_id = records[record_index].invocation_id
+                record_index += 1
+            evidence.append({
                 "from_place_id": leg.from_place_id,
                 "to_place_id": leg.to_place_id,
                 "tool_name": self.tool_name,
-                "tool_invocation_id": records[index].invocation_id if index < len(records) else None,
-                "status": "succeeded",
+                "tool_invocation_id": invocation_id,
+                "route_call_sequence": index + 1,
+                "status": "retained" if retained else "succeeded",
                 "provider_name": leg.provider_name,
                 "distance_m": leg.distance_m,
                 "duration_s": leg.duration_s,
                 "geometry_points": len(leg.geometry),
                 "is_mock": leg.is_mock,
-            }
-            for index, leg in enumerate(planned.route_segments)
-        ]
+            })
+        self._route_evidence_by_task[task_id] = evidence
         return planned
 
     async def plan_remaining(
@@ -155,16 +167,30 @@ class RouteAgent:
         *,
         travel_preference: str,
         pace: str,
+        auto_schedule: bool = False,
+        protected_place_ids: set[str] | None = None,
+        preserved_route_segments: list[Any] | None = None,
         request_id: str,
         correlation_id: str,
         task_id: str,
     ) -> tuple[list[Any], list[Any], list[dict[str, Any]], bool]:
-        """Validate daily order and measure only supported within-day walking legs."""
+        """Validate daily order and measure only supported within-day walking legs.
+
+        Manual itinerary edits may ask the route agent to assign feasible arrival
+        times. In that mode each day starts at 09:00 and each following stop is
+        moved forward when measured walking time requires it.
+        Agent generated plans keep strict validation and still fail on conflicts.
+        """
         self._load_skill()
         all_specs = []
         route_segments = []
         daily_plan: list[dict[str, Any]] = []
         route_evidence: list[dict[str, Any]] = []
+        protected_ids = protected_place_ids or set()
+        preserved_by_pair = {
+            (segment.from_place_id, segment.to_place_id): segment
+            for segment in (preserved_route_segments or [])
+        }
         all_place_ids = [stop.place_id for day in days for stop in day.stops]
         if not all_place_ids or len(all_place_ids) != len(set(all_place_ids)):
             raise ItineraryInvariantError("A multi-day plan must contain distinct provider-backed places")
@@ -180,62 +206,108 @@ class RouteAgent:
         for day in days:
             day_specs = []
             day_segments = []
+            scheduled_arrivals: list[str] = []
             previous_arrival: datetime | None = None
             previous_visit_min = 0
             for item in day.stops:
-                arrival = datetime.combine(day.date, time.fromisoformat(item.arrival_time))
+                arrival = datetime.combine(
+                    day.date,
+                    time(9, 0) if auto_schedule and not day_specs
+                    else time.fromisoformat(item.arrival_time),
+                )
                 if previous_arrival is not None:
                     if use_walking_routes:
                         origin = places[day_specs[-1].place_id]
                         destination = places[item.place_id]
-                        response = await self.planner.calculate_route(
-                            RouteRequest(
-                                origin=Coordinates(
-                                    longitude=origin.longitude,
-                                    latitude=origin.latitude,
-                                    coordinate_system=origin.coordinate_system,
-                                ),
-                                destination=Coordinates(
-                                    longitude=destination.longitude,
-                                    latitude=destination.latitude,
-                                    coordinate_system=destination.coordinate_system,
-                                ),
-                                travel_mode="walking",
-                            ),
-                            request_id=request_id,
-                            correlation_id=correlation_id,
-                            task_id=task_id,
+                        pair = (day_specs[-1].place_id, item.place_id)
+                        preserved = preserved_by_pair.get(pair)
+                        can_reuse = (
+                            preserved is not None
+                            and pair[0] in protected_ids
+                            and pair[1] in protected_ids
+                            and preserved.distance_m is not None
+                            and preserved.duration_s is not None
+                            and preserved.geometry is not None
+                            and len(preserved.geometry) >= 2
+                            and preserved.coordinate_system
+                            and preserved.provider_name
                         )
-                        leg = self.planner._route_spec(day_specs[-1].place_id, item.place_id, response)
-                        invocation_id = self._last_route_invocation_by_task.get(task_id)
+                        if can_reuse:
+                            leg = RouteSegmentSpec(
+                                from_place_id=pair[0],
+                                to_place_id=pair[1],
+                                travel_mode="walking",
+                                distance_m=preserved.distance_m,
+                                duration_s=preserved.duration_s,
+                                geometry=preserved.geometry,
+                                coordinate_system=preserved.coordinate_system,
+                                provider_name=preserved.provider_name,
+                                is_mock=preserved.is_mock,
+                            )
+                            invocation_id = None
+                            evidence_status = "retained"
+                        else:
+                            response = await self.planner.calculate_route(
+                                RouteRequest(
+                                    origin=Coordinates(
+                                        longitude=origin.longitude,
+                                        latitude=origin.latitude,
+                                        coordinate_system=origin.coordinate_system,
+                                    ),
+                                    destination=Coordinates(
+                                        longitude=destination.longitude,
+                                        latitude=destination.latitude,
+                                        coordinate_system=destination.coordinate_system,
+                                    ),
+                                    travel_mode="walking",
+                                ),
+                                request_id=request_id,
+                                correlation_id=correlation_id,
+                                task_id=task_id,
+                            )
+                            leg = self.planner._route_spec(pair[0], pair[1], response)
+                            invocation_id = self._last_route_invocation_by_task.get(task_id)
+                            evidence_status = "succeeded"
                         route_evidence.append({
                             "date": day.date.isoformat(),
-                            "from_place_id": day_specs[-1].place_id,
-                            "to_place_id": item.place_id,
+                            "from_place_id": pair[0],
+                            "to_place_id": pair[1],
                             "tool_name": self.tool_name,
                             "tool_invocation_id": invocation_id,
-                            "status": "succeeded",
-                            "provider_name": response.provider_name,
-                            "distance_m": response.distance_m,
-                            "duration_s": response.duration_s,
-                            "geometry_points": len(response.geometry or []),
-                            "is_mock": response.is_mock,
+                            "route_call_sequence": len(route_evidence) + 1,
+                            "status": evidence_status,
+                            "provider_name": leg.provider_name,
+                            "distance_m": leg.distance_m,
+                            "duration_s": leg.duration_s,
+                            "geometry_points": len(leg.geometry),
+                            "is_mock": leg.is_mock,
                         })
                         day_segments.append(leg)
                         route_segments.append(leg)
-                        is_mock = is_mock or response.is_mock
+                        is_mock = is_mock or leg.is_mock
                         earliest_next = previous_arrival + timedelta(
-                            minutes=previous_visit_min + response.duration_s / 60,
+                            minutes=previous_visit_min + leg.duration_s / 60,
                         )
                         if arrival < earliest_next:
-                            raise ItineraryInvariantError(
-                                f"The schedule on {day.date.isoformat()} conflicts with measured walking time."
-                            )
-                        route_distance = response.distance_m
-                        route_duration_min = response.duration_s / 60
+                            if not auto_schedule:
+                                raise ItineraryInvariantError(
+                                    f"The schedule on {day.date.isoformat()} conflicts with measured walking time."
+                                )
+                            scheduled = earliest_next.replace(second=0, microsecond=0)
+                            if scheduled < earliest_next:
+                                scheduled += timedelta(minutes=1)
+                            arrival = scheduled
+                        route_distance = leg.distance_m
+                        route_duration_min = leg.duration_s / 60
                     else:
                         route_distance = None
                         route_duration_min = None
+                        if auto_schedule:
+                            earliest_next = previous_arrival + timedelta(
+                                minutes=previous_visit_min + 90,
+                            )
+                            if arrival < earliest_next:
+                                arrival = earliest_next
                 else:
                     route_distance = None
                     route_duration_min = None
@@ -250,6 +322,7 @@ class RouteAgent:
                 )
                 day_specs.append(spec)
                 all_specs.append(spec)
+                scheduled_arrivals.append(arrival.time().isoformat(timespec="minutes"))
                 previous_arrival = arrival
                 previous_visit_min = item.visit_duration_min
             day_distance = sum(segment.distance_m for segment in day_segments)
@@ -261,14 +334,14 @@ class RouteAgent:
                 "stops": [
                     {
                         "place_id": item.place_id,
-                        "arrival_time": item.arrival_time,
+                        "arrival_time": scheduled_arrivals[index],
                         "visit_duration_min": item.visit_duration_min,
                         "notes": item.notes,
                         "schedule_is_suggestion": True,
                         "place_name": places[item.place_id].name,
                         "place_category": places[item.place_id].category,
                     }
-                    for item in day.stops
+                    for index, item in enumerate(day.stops)
                 ],
                 "notes": day.notes,
                 "route_support": (
@@ -344,7 +417,10 @@ class RouteCritic:
     ) -> list[str]:
         findings: list[str] = []
         if len(plan.route_segments) != expected_leg_count:
-            findings.append("Every adjacent stop pair must have one measured walking route.")
+            findings.append(
+                f"Every adjacent stop pair must have one measured walking route. "
+                f"Expected {expected_leg_count} route legs, received {len(plan.route_segments)}."
+            )
         if expected_pairs is None:
             expected_pairs = list(zip(
                 [stop.place_id for stop in plan.stops],
@@ -352,7 +428,10 @@ class RouteCritic:
             ))
         actual_pairs = [(leg.from_place_id, leg.to_place_id) for leg in plan.route_segments]
         if actual_pairs != expected_pairs:
-            findings.append("Route legs must connect each adjacent stop pair in itinerary order.")
+            findings.append(
+                "Route legs must connect each adjacent stop pair in itinerary order. "
+                f"Expected pairs: {expected_pairs}. Actual pairs: {actual_pairs}."
+            )
         for leg in plan.route_segments:
             if leg.distance_m < 0 or leg.duration_s < 0:
                 findings.append("Route distance and duration must be non-negative provider values.")
@@ -425,28 +504,88 @@ class ItinerarySuperAgent:
         current = self.itineraries.get_current(itinerary_id)
         if current.state_revision != expected_revision:
             raise ItineraryConflict("The itinerary changed concurrently. Reload and retry.")
+        if exploration_id and self.session.get(ExplorationSession, exploration_id) is not None:
+            ExplorationCatalogService(self.session).ensure_discovered_place(exploration_id, place_id)
+            self.session.commit()
+            self.itineraries.select_discovered_place(exploration_id, place_id)
         self.itineraries.record_user_selection(
             itinerary_id, place_id, actor_id=actor_id, exploration_id=exploration_id,
         )
         task_id = str(uuid4())
         loop_record = None
+        planned_daily_plan: list[dict[str, Any]] = []
         if planned_plan is not None or self.super_agent_loop is None:
-            planned = planned_plan or await self.route_agent.plan_addition(
-                itinerary_id, place_id, request_id=request_id,
-                correlation_id=correlation_id, task_id=task_id,
-            )
+            if planned_plan is not None:
+                planned = planned_plan
+            elif current.daily_plan:
+                addition_days = self._days_with_added_place(current, place_id)
+                stops, route_segments, planned_daily_plan, is_mock = await self.route_agent.plan_multiday(
+                    addition_days,
+                    travel_preference=self._travel_preference(current),
+                    pace=(current.planning_request or {}).get("pace", "moderate"),
+                    auto_schedule=True,
+                    protected_place_ids={
+                        stop.place_id for stop in current.stops
+                        if stop.is_locked or stop.status.value in {"completed", "in_progress"}
+                    },
+                    preserved_route_segments=current.route_segments,
+                    request_id=request_id,
+                    correlation_id=correlation_id,
+                    task_id=task_id,
+                )
+                planned = PlannedItinerary(
+                    stops=stops,
+                    route_segments=route_segments,
+                    total_distance_m=sum(item.distance_m for item in route_segments),
+                    total_duration_s=sum(item.duration_s for item in route_segments),
+                    is_mock=is_mock,
+                )
+            else:
+                planned = await self.route_agent.plan_addition(
+                    itinerary_id, place_id, request_id=request_id,
+                    correlation_id=correlation_id, task_id=task_id,
+                )
+            planned = self._preserve_stop_state(current, planned)
             planned = self._mark_discovery_selection(planned, place_id, exploration_id)
         else:
             planned_holder: dict[str, PlannedItinerary] = {}
+            daily_plan_holder: dict[str, list[dict[str, Any]]] = {}
 
             async def run_route_agent(arguments, _context) -> AgentLoopChildResult:
                 if arguments.get("place_id") != place_id:
                     raise ValueError("Route Agent must plan the explicitly selected place.")
-                route_plan = await self.route_agent.plan_addition(
-                    itinerary_id, place_id, request_id=request_id,
-                    correlation_id=correlation_id, task_id=task_id,
-                )
-                selected_plan = self._mark_discovery_selection(route_plan, place_id, exploration_id)
+                if current.daily_plan:
+                    addition_days = self._days_with_added_place(current, place_id)
+                    stops, route_segments, daily_plan, is_mock = await self.route_agent.plan_multiday(
+                        addition_days,
+                        travel_preference=self._travel_preference(current),
+                        pace=(current.planning_request or {}).get("pace", "moderate"),
+                        auto_schedule=True,
+                        protected_place_ids={
+                            stop.place_id for stop in current.stops
+                            if stop.is_locked or stop.status.value in {"completed", "in_progress"}
+                        },
+                        preserved_route_segments=current.route_segments,
+                        request_id=request_id,
+                        correlation_id=correlation_id,
+                        task_id=task_id,
+                    )
+                    route_plan = PlannedItinerary(
+                        stops=stops,
+                        route_segments=route_segments,
+                        total_distance_m=sum(item.distance_m for item in route_segments),
+                        total_duration_s=sum(item.duration_s for item in route_segments),
+                        is_mock=is_mock,
+                    )
+                    daily_plan_holder["value"] = daily_plan
+                else:
+                    route_plan = await self.route_agent.plan_addition(
+                        itinerary_id, place_id, request_id=request_id,
+                        correlation_id=correlation_id, task_id=task_id,
+                    )
+                selected_plan = self._preserve_stop_state(current, route_plan)
+                selected_plan = self._mark_discovery_selection(selected_plan, place_id, exploration_id)
+                selected_daily_plan = daily_plan_holder.get("value", current.daily_plan)
                 self.itineraries.validate_proposal(VersionProposal(
                     itinerary_id=itinerary_id,
                     expected_revision=expected_revision,
@@ -454,28 +593,53 @@ class ItinerarySuperAgent:
                     route_segments=selected_plan.route_segments,
                     created_by="route_agent",
                     change_reason=f"User {actor_id} selected place {place_id}",
-                    travel_mode="walking",
+                    travel_mode=current.travel_mode,
                     created_reason=ItineraryChangeReason.PLACE_ADDED,
+                    daily_plan=selected_daily_plan,
                 ))
-                findings = self.critic.review(
-                    selected_plan, expected_leg_count=max(0, len(selected_plan.stops) - 1),
-                )
+                expected_pairs = self._daily_pairs(selected_daily_plan) if selected_daily_plan else None
+                findings = []
+                if self._travel_preference(current) == "walking":
+                    findings = self.critic.review(
+                        selected_plan,
+                        expected_leg_count=(len(expected_pairs) if expected_pairs is not None else max(0, len(selected_plan.stops) - 1)),
+                        expected_pairs=expected_pairs,
+                    )
                 if findings:
                     raise ItineraryInvariantError("Route Critic rejected candidate: " + " ".join(findings))
                 planned_holder["plan"] = selected_plan
+                if selected_daily_plan:
+                    daily_plan_holder["value"] = selected_daily_plan
+                route_summary = (
+                    f"Route Agent planned {len(selected_plan.stops)} selected stops across "
+                    f"{len(selected_plan.route_segments)} provider-backed walking legs."
+                    if self._travel_preference(current) == "walking" and selected_daily_plan
+                    else (
+                        f"Route Agent returned {len(selected_plan.stops)} stops with measured walking legs, "
+                        "but no dated schedule was available."
+                        if self._travel_preference(current) == "walking"
+                        else (
+                            f"Route Agent scheduled {len(selected_plan.stops)} selected stops across "
+                            "the requested dates; this transport mode has no configured route Provider."
+                            if selected_daily_plan
+                            else "Route Agent returned no dated schedule because this transport mode has no configured route Provider."
+                        )
+                    )
+                )
                 return AgentLoopChildResult(
-                    summary=(
-                        f"Route Agent planned {len(selected_plan.stops)} selected stops across "
-                        f"{len(selected_plan.route_segments)} provider-backed walking legs."
-                    ),
+                    summary=route_summary,
                     result={
+                        "days": selected_daily_plan,
                         "place_ids": [stop.place_id for stop in selected_plan.stops],
                         "route_leg_count": len(selected_plan.route_segments),
                         "route_legs": self.route_agent.route_evidence_for_task(task_id),
                         "total_distance_m": selected_plan.total_distance_m,
                         "total_duration_s": selected_plan.total_duration_s,
                         "is_mock": selected_plan.is_mock,
-                        "deterministic_route_critic": "accepted",
+                        "unsupported_transport": self._travel_preference(current) != "walking",
+                        "deterministic_route_critic": (
+                            "accepted" if self._travel_preference(current) == "walking" else "not_required"
+                        ),
                     },
                     provider_name="route_agent",
                     is_mock=selected_plan.is_mock,
@@ -504,6 +668,7 @@ class ItinerarySuperAgent:
                 },
                 allowed_agent_names={RouteAgent.name},
                 required_agent_names={RouteAgent.name},
+                finish_after_approved_action=True,
             ), agents={RouteAgent.name: run_route_agent})
 
             if (
@@ -534,6 +699,7 @@ class ItinerarySuperAgent:
                     change=ItineraryChangeSummary(),
                 )
             planned = planned_holder["plan"]
+            planned_daily_plan = daily_plan_holder.get("value", current.daily_plan)
         proposal = VersionProposal(
             itinerary_id=itinerary_id,
             expected_revision=expected_revision,
@@ -544,14 +710,19 @@ class ItinerarySuperAgent:
             travel_mode=current.travel_mode,
             created_reason=ItineraryChangeReason.PLACE_ADDED,
             planning_request=current.planning_request,
-            daily_plan=current.daily_plan,
+            daily_plan=planned_daily_plan or current.daily_plan,
             source_version_number=current.version_number,
         )
         # E1 validates explicit selection, protected stops, and revision before Critic approval.
         self.itineraries.validate_proposal(proposal)
-        findings = self.critic.review(
-            planned, expected_leg_count=max(0, len(planned.stops) - 1),
-        )
+        expected_pairs = self._daily_pairs(planned_daily_plan) if planned_daily_plan else None
+        findings = []
+        if self._travel_preference(current) == "walking":
+            findings = self.critic.review(
+                planned,
+                expected_leg_count=(len(expected_pairs) if expected_pairs is not None else max(0, len(planned.stops) - 1)),
+                expected_pairs=expected_pairs,
+            )
         if findings:
             raise ItineraryInvariantError("Route Critic rejected candidate: " + " ".join(findings))
         candidate = self.itineraries.propose(proposal)
@@ -663,6 +834,117 @@ class ItinerarySuperAgent:
 
     def undo(self, itinerary_id: str, *, actor_id: str, expected_revision: int) -> ItinerarySnapshot:
         return self.itineraries.undo(itinerary_id, actor_id=actor_id, expected_revision=expected_revision)
+
+    @staticmethod
+    def _travel_preference(current: ItinerarySnapshot) -> str:
+        """Use the original planning preference when rebuilding a dated candidate."""
+        if current.planning_request:
+            return str(current.planning_request.get("travel_preference") or current.travel_mode)
+        return current.travel_mode
+
+    @staticmethod
+    def _preserve_stop_state(current: ItinerarySnapshot, planned: PlannedItinerary) -> PlannedItinerary:
+        """Carry completed, in-progress, locked, and user selection state into an additive candidate."""
+        previous = {stop.place_id: stop for stop in current.stops}
+        stops = []
+        for stop in planned.stops:
+            existing = previous.get(stop.place_id)
+            if existing is None:
+                stops.append(stop.model_copy(update={
+                    "selection_source": SelectionSource.USER,
+                    "added_by": "user",
+                    "original_user_selection": False,
+                }))
+                continue
+            stops.append(stop.model_copy(update={
+                "status": existing.status,
+                "is_locked": existing.is_locked,
+                "original_user_selection": existing.original_user_selection,
+                "selection_source": existing.selection_source,
+                "added_by": existing.added_by,
+                "completed_at": existing.completed_at,
+            }))
+        return PlannedItinerary(
+            stops=stops,
+            route_segments=planned.route_segments,
+            total_distance_m=planned.total_distance_m,
+            total_duration_s=planned.total_duration_s,
+            is_mock=planned.is_mock,
+        )
+
+    @staticmethod
+    def _daily_pairs(daily_plan: list[dict[str, Any]]) -> list[tuple[str, str]]:
+        """Return only route legs that belong to the same dated day."""
+        return [
+            (left["place_id"], right["place_id"])
+            for day in daily_plan
+            for left, right in zip(day.get("stops", []), day.get("stops", [])[1:])
+        ]
+
+    @staticmethod
+    def _days_with_added_place(current: ItinerarySnapshot, place_id: str) -> list[PlannedDayInput]:
+        """Insert a newly selected place into the first day of a dated plan.
+
+        Existing stop order and protected stops are retained. Route planning then
+        measures only the adjacent pairs inside each day, which matches the
+        route segments stored for a multi-day itinerary.
+        """
+        source_days = current.daily_plan
+        existing_ids = {
+            stop.get("place_id")
+            for day in source_days
+            for stop in day.get("stops", [])
+        }
+        if place_id in existing_ids:
+            raise ItineraryInvariantError("The selected place is already in the itinerary")
+
+        protected_ids = {
+            stop.place_id for stop in current.stops
+            if stop.is_locked or stop.status.value in {"completed", "in_progress"}
+        }
+        normalized: list[dict[str, Any]] = []
+        for day in source_days:
+            normalized.append({
+                "date": day["date"],
+                "theme": day.get("theme", "行程调整"),
+                "overview": "按当前地点顺序安排一日候选行程，新增地点将通过真实路线重新计算。",
+                "notes": "",
+                "stops": [
+                    {
+                        "place_id": stop["place_id"],
+                        "arrival_time": stop.get("arrival_time", "09:00"),
+                        "visit_duration_min": stop.get("visit_duration_min", 60),
+                        "notes": "",
+                    }
+                    for stop in day.get("stops", [])
+                ],
+            })
+
+        represented_ids = {
+            stop["place_id"] for day in normalized for stop in day["stops"]
+        }
+        missing_ids = [stop.place_id for stop in current.stops if stop.place_id not in represented_ids]
+        if missing_ids:
+            normalized[0]["stops"].extend({
+                "place_id": missing_id,
+                "arrival_time": "09:00",
+                "visit_duration_min": 60,
+                "notes": "根据当前行程补回",
+            } for missing_id in missing_ids)
+
+        first_stops = normalized[0]["stops"]
+        protected_indices = [
+            index for index, stop in enumerate(first_stops)
+            if stop["place_id"] in protected_ids
+        ]
+        insertion_index = max(protected_indices) + 1 if protected_indices else len(first_stops)
+        first_stops.insert(insertion_index, {
+            "place_id": place_id,
+            "arrival_time": "09:00",
+            "visit_duration_min": 60,
+            "notes": "",
+        })
+        return [PlannedDayInput.model_validate(day) for day in normalized]
 
     @staticmethod
     def _compare(current: ItinerarySnapshot, candidate: ItinerarySnapshot) -> ItineraryChangeSummary:

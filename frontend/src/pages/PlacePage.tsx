@@ -87,7 +87,7 @@ export function PlacePage() {
           itineraryId,
           place.id,
           current.state_revision,
-          discovery ? state.exploration?.session_id : undefined,
+          state.exploration?.session_id,
         );
       },
       (result) => {

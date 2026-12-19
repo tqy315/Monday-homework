@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import date
 from uuid import uuid4
 
 import pytest
@@ -22,6 +23,7 @@ from city_quest.domain.itinerary import (
     SelectionSource,
 )
 from city_quest.domain.places import PlaceCategory, PlaceData, PlaceSourceType
+from city_quest.domain.trip_planning import PlannedDayInput
 from city_quest.providers.contracts import Coordinates, RouteResponse, RouteStep
 from city_quest.services.itineraries import ItineraryService
 from city_quest.services.places import PlaceService
@@ -36,9 +38,10 @@ class MarkedMockRoutingProvider:
     name = "explicit_test_mock_routing"
     is_mock = True
 
-    def __init__(self, *, fail: bool = False) -> None:
+    def __init__(self, *, fail: bool = False, duration_s: float | None = None) -> None:
         self.calls = []
         self.fail = fail
+        self.duration_s = duration_s
 
     async def calculate_route(self, request, *, request_id=None, correlation_id=None):
         self.calls.append(request)
@@ -46,13 +49,14 @@ class MarkedMockRoutingProvider:
             raise RuntimeError("Mock route failure")
         distance = round(abs(request.destination.longitude - request.origin.longitude) * 100_000 + 100, 2)
         geometry = [request.origin, request.destination]
+        duration_s = self.duration_s if self.duration_s is not None else distance / 1.2
         return RouteResponse(
             origin=request.origin, destination=request.destination, travel_mode="walking",
-            distance_m=distance, duration_s=distance / 1.2,
+            distance_m=distance, duration_s=duration_s,
             geometry=geometry, geometry_status="available",
             segments=[RouteStep(
                 sequence_number=1, instruction="Mock test route", distance_m=distance,
-                duration_s=distance / 1.2, geometry=geometry,
+                duration_s=duration_s, geometry=geometry,
             )],
             provider_name=self.name, route_status="available", is_mock=True,
         )
@@ -99,6 +103,38 @@ def test_initial_selection_creates_ordered_provider_route_segments(migrated_data
         assert all(segment.is_mock for segment in itinerary.route_segments)
         assert len(provider.calls) == 2
         assert all(stop.original_user_selection for stop in itinerary.stops)
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_manual_route_auto_schedules_after_measured_walking_time(migrated_database) -> None:
+    engine = create_engine(f"sqlite:///{migrated_database.as_posix()}")
+    session = Session(engine, expire_on_commit=False)
+    provider = MarkedMockRoutingProvider(duration_s=3661)
+    try:
+        ids = _places(session, count=2)
+        workflow = _workflow(session, provider)
+        days = [PlannedDayInput.model_validate({
+            "date": date(2027, 8, 1),
+            "theme": "自动排程",
+            "overview": "根据真实路线安排时间。",
+            "stops": [
+                {"place_id": ids[0], "arrival_time": "09:00", "visit_duration_min": 60, "notes": ""},
+                {"place_id": ids[1], "arrival_time": "09:01", "visit_duration_min": 60, "notes": ""},
+            ],
+            "notes": "",
+        })]
+        _, _, daily_plan, _ = asyncio.run(workflow.route_agent.plan_multiday(
+            days,
+            travel_preference="walking",
+            pace="moderate",
+            auto_schedule=True,
+            request_id="auto-schedule-request",
+            correlation_id="auto-schedule-correlation",
+            task_id="auto-schedule-task",
+        ))
+        assert [stop["arrival_time"] for stop in daily_plan[0]["stops"]] == ["09:00", "11:02"]
     finally:
         session.close()
         engine.dispose()
@@ -210,6 +246,41 @@ def test_route_planner_never_moves_progress_protected_stops(migrated_database, p
         ))
         assert result.candidate.stops[0].place_id == ids[0]
         assert result.candidate.stops[0].status == progress
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_route_addition_restarts_after_last_visited_stop(migrated_database) -> None:
+    engine = create_engine(f"sqlite:///{migrated_database.as_posix()}")
+    session = Session(engine, expire_on_commit=False)
+    provider = MarkedMockRoutingProvider()
+    try:
+        ids = _places(session, count=4)
+        service = ItineraryService(session)
+        workflow = _workflow(session, provider)
+        initial = asyncio.run(workflow.create_initial(
+            {"owner_id": "user-1", "city_id": "changsha", "title": "visited anchor",
+             "selected_place_ids": ids[:3]},
+            actor_id="user-1", request_id="request", correlation_id="correlation",
+        ))
+        completed_first = service.mark_stop_completed(
+            initial.itinerary_id, ids[0], expected_revision=initial.state_revision,
+        )
+        completed_second = service.mark_stop_completed(
+            initial.itinerary_id, ids[1], expected_revision=completed_first.state_revision,
+        )
+        result = asyncio.run(workflow.propose_addition(
+            completed_second.itinerary_id, ids[3], actor_id="user-1",
+            expected_revision=completed_second.state_revision,
+            request_id="request", correlation_id="correlation",
+        ))
+        assert [stop.place_id for stop in result.candidate.stops] == [ids[0], ids[1], ids[3], ids[2]]
+        assert result.candidate.stops[0].status == StopStatus.COMPLETED
+        assert result.candidate.stops[1].status == StopStatus.COMPLETED
+        assert len(provider.calls) == 4
+        assert provider.calls[-2].origin.longitude == pytest.approx(112.901)
+        assert provider.calls[-2].destination.longitude == pytest.approx(112.903)
     finally:
         session.close()
         engine.dispose()

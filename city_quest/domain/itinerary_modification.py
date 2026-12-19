@@ -14,6 +14,7 @@ class AIItineraryRevisionRequest(BaseModel):
     expected_revision: int = Field(ge=1)
     base_version_number: int = Field(ge=1)
     instruction: str = Field(min_length=3, max_length=2_000)
+    exploration_id: str | None = Field(default=None, max_length=36)
 
 
 class ManualItineraryRevisionRequest(BaseModel):
@@ -24,3 +25,4 @@ class ManualItineraryRevisionRequest(BaseModel):
     base_version_number: int = Field(ge=1)
     exploration_id: str | None = Field(default=None, max_length=36)
     days: list[PlannedDayInput] = Field(min_length=1, max_length=14)
+    visited_place_ids: list[str] = Field(default_factory=list, max_length=100)

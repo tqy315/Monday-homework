@@ -320,6 +320,12 @@ class ItineraryService:
             UserPlaceSelection.place_id == place_id,
         ))
         if selection:
+            if exploration_id and selection.exploration_id != exploration_id:
+                selection.exploration_id = exploration_id
+                selection.actor_id = actor_id
+                selection.selected_at = self.now_fn()
+                self.session.commit()
+                self.session.refresh(selection)
             return selection
         selection = UserPlaceSelection(
             id=str(uuid4()), itinerary_id=itinerary_id, place_id=place_id,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, time, timedelta
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -31,8 +32,10 @@ from city_quest.domain.itinerary import (
 )
 from city_quest.domain.itinerary_modification import ManualItineraryRevisionRequest
 from city_quest.domain.trip_planning import PlannedDayInput, TripPlanningRequest
+from city_quest.db.models.exploration import ExplorationSession
 from city_quest.db.models.place import PlaceDiscovery
 from city_quest.providers.contracts import NearbyPlacesResponse, PlaceSearchRequest
+from city_quest.services.exploration_catalog import ExplorationCatalogService
 from city_quest.services.itineraries import ItineraryService
 from city_quest.services.place_search import PlaceSearchService
 from city_quest.services.places import PlaceService
@@ -88,6 +91,7 @@ class ItineraryRevisionWorkflow:
         exploration_id: str | None,
         request_id: str,
         correlation_id: str,
+        visited_place_ids: list[str],
     ) -> ItineraryWorkflowResult:
         base, replacing_candidate = self.get_base(
             itinerary_id,
@@ -95,6 +99,7 @@ class ItineraryRevisionWorkflow:
             base_version_number=request.base_version_number,
         )
         self._validate_days(base, request.days)
+        self._validate_protected_stops(base, request.days)
         base_ids = {stop.place_id for stop in base.stops}
         requested_ids = {stop.place_id for day in request.days for stop in day.stops}
         removed_ids = base_ids - requested_ids
@@ -116,6 +121,7 @@ class ItineraryRevisionWorkflow:
             user_removed_place_ids={stop.place_id for stop in base.stops}
             - {stop.place_id for day in request.days for stop in day.stops},
             exploration_id=exploration_id,
+            visited_place_ids=visited_place_ids,
         )
 
     async def ai_revision(
@@ -126,6 +132,7 @@ class ItineraryRevisionWorkflow:
         expected_revision: int,
         base_version_number: int,
         instruction: str,
+        exploration_id: str | None,
         request_id: str,
         correlation_id: str,
     ) -> ItineraryWorkflowResult:
@@ -134,6 +141,15 @@ class ItineraryRevisionWorkflow:
             expected_revision=expected_revision,
             base_version_number=base_version_number,
         )
+        if exploration_id is None:
+            exploration_id = self.session.scalar(
+                select(ExplorationSession.id)
+                .where(
+                    ExplorationSession.itinerary_id == base.itinerary_id,
+                    ExplorationSession.status.in_(("active", "paused", "awaiting_location")),
+                )
+                .order_by(ExplorationSession.updated_at.desc())
+            )
         original_days = self._base_days(base)
         task_id = str(uuid4())
         city_id = self._city_id(base)
@@ -145,13 +161,20 @@ class ItineraryRevisionWorkflow:
             for candidate_city in city_ids
             for item in self.places.list_city(candidate_city)
         }
+        explicitly_removable_place_ids = self._explicitly_requested_removal_ids(
+            instruction,
+            base.stops,
+        )
         allowed_place_ids = set(place_records)
         selected_place_ids: set[str] = set()
         planned: dict[str, Any] = {}
         planning_request = self._planning_request(base, original_days, actor_id)
 
         async def discover(arguments: dict[str, Any], context: AgentExecutionContext) -> AgentLoopChildResult:
-            keywords = EditDiscoveryInput.model_validate(arguments).keywords
+            keywords = self._discovery_keywords(
+                arguments,
+                task.context.get("revision_intent", {}),
+            )
             result = await self.runtime.registry.execute(
                 "search_travel_places",
                 {
@@ -226,7 +249,16 @@ class ItineraryRevisionWorkflow:
                          "source_name": item.place.source_name, "is_mock": item.is_mock}
                         for item in eligible if item.place.id in chosen
                     ],
+                    "provider_places": [
+                        {"place_id": item.place.id, "name": item.place.name, "provider_place_id": item.place.provider_place_id}
+                        for item in eligible
+                    ],
+                    "selected_places": [
+                        {"place_id": item.place.id, "name": item.place.name, "provider_place_id": item.place.provider_place_id}
+                        for item in eligible if item.place.id in chosen
+                    ],
                     "selected_place_ids": sorted(chosen),
+                    "required_place_ids_found": sorted(chosen),
                     "is_mock": provider_result.is_mock,
                 },
                 provider_name=execution.provider_name,
@@ -238,8 +270,10 @@ class ItineraryRevisionWorkflow:
             )
 
         async def route(arguments: dict[str, Any], context: AgentExecutionContext) -> AgentLoopChildResult:
-            days = [PlannedDayInput.model_validate(item) for item in arguments.get("days", [])]
+            days = self._normalize_route_days(arguments.get("days", []), original_days)
+            days = self._preserve_protected_prefix(base, days)
             self._validate_days(base, days)
+            self._validate_protected_stops(base, days)
             day_place_ids = [stop.place_id for day in days for stop in day.stops]
             if not day_place_ids or len(day_place_ids) != len(set(day_place_ids)):
                 raise ValueError("A revision must contain distinct itinerary stops.")
@@ -249,19 +283,39 @@ class ItineraryRevisionWorkflow:
             if not new_ids.issubset(selected_place_ids):
                 raise ValueError("Every added Place must be returned and selected by Discovery Agent.")
             removed_ids = {stop.place_id for stop in base.stops} - set(day_place_ids)
-            explicitly_removed = set(arguments.get("user_removed_place_ids", []))
-            intent = task.context.get("revision_intent", {})
-            declared_targets = set(intent.get("target_place_ids", []))
-            if removed_ids - explicitly_removed:
-                raise ValueError("Route Agent cannot silently remove a user-selected Place. Identify the removals requested by the user.")
-            if explicitly_removed - declared_targets:
-                raise ValueError("The proposed removal does not match the structured user revision intent.")
+            raw_removed_ids = arguments.get("user_removed_place_ids", [])
+            if not isinstance(raw_removed_ids, list) or any(not isinstance(item, str) for item in raw_removed_ids):
+                raise ValueError("user_removed_place_ids must be a list of existing internal Place IDs.")
+            explicitly_removed = set(raw_removed_ids)
+            if explicitly_removed - explicitly_removable_place_ids:
+                raise ValueError("Route Agent listed a removal that the user did not explicitly request.")
+            unauthorized_removals = removed_ids - explicitly_removable_place_ids
+            if unauthorized_removals:
+                raise ValueError(
+                    "Route Agent removed existing Place IDs that the user did not explicitly name for removal: "
+                    + ", ".join(sorted(unauthorized_removals))
+                )
             for place_id in new_ids:
-                self.itineraries.record_user_selection(base.itinerary_id, place_id, actor_id=actor_id)
+                if exploration_id:
+                    ExplorationCatalogService(self.session).ensure_discovered_place(exploration_id, place_id)
+                    self.session.commit()
+                    self.itineraries.select_discovered_place(exploration_id, place_id)
+                self.itineraries.record_user_selection(
+                    base.itinerary_id,
+                    place_id,
+                    actor_id=actor_id,
+                    exploration_id=exploration_id,
+                )
             plan = await self.route_agent.plan_multiday(
                 days,
                 travel_preference=self._travel_preference(base),
                 pace=(base.planning_request or {}).get("pace", "moderate"),
+                auto_schedule=True,
+                protected_place_ids={
+                    stop.place_id for stop in base.stops
+                    if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS} or stop.is_locked
+                },
+                preserved_route_segments=base.route_segments,
                 request_id=context.request_id,
                 correlation_id=context.correlation_id,
                 task_id=context.task_id,
@@ -281,15 +335,31 @@ class ItineraryRevisionWorkflow:
                 user_removed_place_ids=removed_ids,
                 actor_id=actor_id,
             )
+            expected_pairs = self._expected_route_pairs(daily_plan, self._travel_preference(base))
+            measured_by_pair = {
+                (segment.from_place_id, segment.to_place_id): segment
+                for segment in route_segments
+            }
+            if all(pair in measured_by_pair for pair in expected_pairs):
+                route_segments = [measured_by_pair[pair] for pair in expected_pairs]
+                proposal = proposal.model_copy(update={"route_segments": route_segments})
             self.itineraries.validate_proposal(proposal)
-            expected_pairs = self._daily_pairs(daily_plan)
+            route_evidence = self.route_agent.route_evidence_for_task(context.task_id)
+            travel_preference = self._travel_preference(base)
             findings = self.critic.review(
                 self._planned_itinerary(stops, route_segments, is_mock),
                 expected_leg_count=len(expected_pairs),
                 expected_pairs=expected_pairs,
             )
             if findings:
-                raise ItineraryInvariantError("Route Critic rejected revision: " + " ".join(findings))
+                actual_pairs = [
+                    (segment.from_place_id, segment.to_place_id)
+                    for segment in route_segments
+                ]
+                raise ItineraryInvariantError(
+                    "Route Critic rejected revision: " + " ".join(findings)
+                    + f" Expected pairs: {expected_pairs}. Actual pairs: {actual_pairs}."
+                )
             planned.update({
                 "proposal": proposal,
                 "days": days,
@@ -300,15 +370,28 @@ class ItineraryRevisionWorkflow:
                 "removed_ids": sorted(removed_ids),
             })
             return AgentLoopChildResult(
-                summary=f"Route Agent prepared {len(stops)} stops and {len(route_segments)} Provider-backed route legs.",
+                summary=(
+                    f"Route Agent prepared {len(stops)} stops and {len(route_segments)} Provider-backed walking route legs."
+                    if travel_preference == "walking"
+                    else f"Route Agent prepared {len(stops)} stops. Route measurements are unsupported for {travel_preference}."
+                ),
                 result={
                     "days": [item.model_dump(mode="json") for item in days],
+                    "daily_plan": daily_plan,
                     "place_ids": day_place_ids,
                     "added_place_ids": sorted(new_ids),
                     "removed_place_ids": sorted(removed_ids),
                     "required_place_ids": [stop.place_id for stop in stops if stop.original_user_selection],
                     "route_leg_count": len(route_segments),
                     "route_pairs": expected_pairs,
+                    "route_legs": route_evidence,
+                    "route_evidence": route_evidence,
+                    "route_requirement": (
+                        "Measure every same-day adjacent pair with the walking Provider."
+                        if travel_preference == "walking"
+                        else "No route legs or estimates are expected for this transport preference."
+                    ),
+                    "unsupported_transport": travel_preference != "walking",
                     "is_mock": is_mock,
                     "critic_findings": [],
                 },
@@ -324,16 +407,25 @@ class ItineraryRevisionWorkflow:
                 "Revise the selected existing itinerary based on the user's natural-language instruction. "
                 "On the first decision, return revision_intent with the requested operation and any known date/place IDs, "
                 "search keywords, order constraints, preserved places, and clarification needs. "
-                "Use only the current version and Provider-backed search results. Call Discovery Agent only when adding a new place. "
+                "Use only the current version and Provider-backed search results. Call Discovery Agent only when adding a new place, "
+                "with arguments containing one string field named keywords. "
+                "Call Route Agent with arguments exactly shaped as {days: [...]}. Every day must include date, theme, overview, stops, and notes. "
+                "Every stop must include place_id, arrival_time in HH:MM, visit_duration_min, and notes. "
+                "Copy the current day's theme, overview, notes, and every unchanged stop field into the new plan. "
+                "Keep dates unique and ascending, retain every protected place at its existing date and relative position, and include all current stops unless the user explicitly requests removal. "
                 "Call Route Agent with a complete dated plan whenever stop/day/order structure changes. "
                 "Review Critic findings before finishing. Do not remove a user-selected place unless it is clearly named "
-                "in the user's request and listed in user_removed_place_ids. Never invent places, routes, or coordinates. "
+                "in the user's request. Existing stop removals are checked against the user's explicit instruction by the server. "
+                "Never invent places, routes, or coordinates. "
                 "Finish only with a complete plan."
             ),
             critic_guidance=(
                 "Check that the requested change is reflected in the final dated plan; every non-current added place came "
                 "from Discovery Agent evidence; protected stops remain; only explicit requested removals occur; no duplicate "
-                "Place IDs exist and measured route legs cover each same-day adjacent pair. Reject unsupported place or route claims."
+                "Place IDs exist. When travel_preference is walking, measured Provider route legs must cover every same-day "
+                "adjacent pair in order. For public_transport, driving, or mixed, if the Route Agent daily_plan marks "
+                "route_support as unsupported_transport and explicitly reports unsupported_transport=true, absence of route "
+                "legs and estimates is expected and must not trigger another Route Agent call. Reject unsupported place or route claims."
             ),
             context={
                 "user_request": instruction,
@@ -351,6 +443,27 @@ class ItineraryRevisionWorkflow:
                     for stop in base.stops
                 ],
                 "planning_request": base.planning_request,
+                "travel_preference": self._travel_preference(base),
+                "route_argument_contract": {
+                    "required_route_dates": [item.date.isoformat() for item in original_days],
+                    "omitted_dates_rule": "An omitted existing date is restored from the current plan by the server.",
+                    "days": [{
+                        "date": "YYYY-MM-DD",
+                        "theme": "copy current day theme",
+                        "overview": "copy current day overview",
+                        "stops": [{
+                            "place_id": "internal Place ID",
+                            "arrival_time": "09:00",
+                            "visit_duration_min": 60,
+                            "notes": "copy or update stop notes",
+                        }],
+                        "notes": "copy current day notes",
+                    }],
+                    "place_id_rule": "use internal Place IDs from the current itinerary or Discovery Agent selected_place_ids",
+                    "discovery_arguments": {"keywords": "one string, for example 洋湖公园"},
+                    "explicitly_removable_place_ids": sorted(explicitly_removable_place_ids),
+                },
+                "explicitly_removable_place_ids": sorted(explicitly_removable_place_ids),
                 "available_existing_place_ids": sorted(allowed_place_ids),
                 "protected_place_ids": [stop.place_id for stop in base.stops if stop.status != StopStatus.PLANNED or stop.is_locked],
                 "must_preserve_place_ids": [stop.place_id for stop in base.stops if stop.original_user_selection],
@@ -363,6 +476,7 @@ class ItineraryRevisionWorkflow:
             requires_revision_intent=True,
             max_iterations=8,
             timeout_seconds=self.runtime.settings.super_agent_max_seconds,
+            finish_after_approved_action=True,
         )
         record = await self.runtime.orchestrator.run(
             task,
@@ -420,10 +534,36 @@ class ItineraryRevisionWorkflow:
         correlation_id: str,
         user_removed_place_ids: set[str],
         exploration_id: str | None = None,
+        visited_place_ids: list[str] | None = None,
     ) -> ItineraryWorkflowResult:
         self._validate_days(base, days)
+        self._validate_protected_stops(base, days)
         base_ids = {stop.place_id for stop in base.stops}
         requested_ids = {stop.place_id for day in days for stop in day.stops}
+        visited_ids = set(visited_place_ids or [])
+        if not visited_ids.issubset(requested_ids):
+            raise ItineraryInvariantError("A place can be marked as visited only when it remains in the edited itinerary.")
+        protected_ids = {
+            stop.place_id for stop in base.stops
+            if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS} or stop.is_locked
+        }
+        if not protected_ids.issubset(requested_ids):
+            raise ItineraryInvariantError("Completed, in-progress, or locked places cannot be removed from an itinerary.")
+        previous_by_id = {stop.place_id: stop for stop in base.stops}
+        invalid_visit_targets = {
+            place_id for place_id in visited_ids
+            if place_id in previous_by_id
+            and previous_by_id[place_id].status not in {
+                StopStatus.PLANNED, StopStatus.COMPLETED, StopStatus.IN_PROGRESS,
+            }
+        }
+        if invalid_visit_targets:
+            raise ItineraryInvariantError("Only planned places can be newly marked as visited.")
+        visited_route_ids = {
+            stop.place_id for stop in base.stops
+            if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS}
+        } | visited_ids
+        self._validate_visited_prefix(days, visited_route_ids)
         added_ids = requested_ids - base_ids
         city_id = self._city_id(base)
         city_ids = {city_id}
@@ -453,12 +593,25 @@ class ItineraryRevisionWorkflow:
             days,
             travel_preference=self._travel_preference(base),
             pace=(base.planning_request or {}).get("pace", "moderate"),
+            auto_schedule=True,
+            protected_place_ids=visited_route_ids | {
+                stop.place_id for stop in base.stops if stop.is_locked
+            },
+            preserved_route_segments=base.route_segments,
             request_id=request_id,
             correlation_id=correlation_id,
             task_id=str(uuid4()),
         )
         stops, route_segments, daily_plan, is_mock = plan
         stops = self._preserve_stop_state(base, stops, place_records)
+        visited_at = self.itineraries.now_fn()
+        stops = [
+            stop.model_copy(update={
+                "status": StopStatus.COMPLETED,
+                "completed_at": visited_at,
+            }) if stop.place_id in visited_ids and stop.status == StopStatus.PLANNED else stop
+            for stop in stops
+        ]
         request = self._planning_request(base, days, actor_id)
         proposal = self._proposal(
             base,
@@ -474,7 +627,7 @@ class ItineraryRevisionWorkflow:
             actor_id=actor_id,
         )
         self.itineraries.validate_proposal(proposal)
-        pairs = self._daily_pairs(daily_plan)
+        pairs = self._expected_route_pairs(daily_plan, self._travel_preference(base))
         findings = self.critic.review(
             self._planned_itinerary(stops, route_segments, is_mock),
             expected_leg_count=len(pairs),
@@ -571,6 +724,95 @@ class ItineraryRevisionWorkflow:
             raise ItineraryInvariantError("A Place cannot appear twice or on multiple dates.")
         self._planning_request(base, days, "itinerary-editor")
 
+    @staticmethod
+    def _discovery_keywords(arguments: dict[str, Any], revision_intent: dict[str, Any]) -> str:
+        """Normalize common model argument shapes to the Discovery contract."""
+        candidates = [
+            revision_intent.get("search_keywords"),
+            arguments.get("keywords"),
+            arguments.get("query"),
+            arguments.get("search_keywords"),
+        ]
+        for value in candidates:
+            if isinstance(value, str) and value.strip():
+                return EditDiscoveryInput(keywords=value.strip()).keywords
+            if isinstance(value, list):
+                phrases = [item.strip() for item in value if isinstance(item, str) and item.strip()]
+                if len(phrases) == 1:
+                    return EditDiscoveryInput(keywords=phrases[0]).keywords
+        raise ValueError(
+            "Discovery Agent requires one string field named keywords. "
+            "Set it to the requested place name, for example keywords='洋湖公园'."
+        )
+
+    @staticmethod
+    def _explicitly_requested_removal_ids(instruction: str, stops) -> set[str]:
+        """Resolve named replacement/removal targets against existing stop names."""
+        normalized_instruction = "".join(instruction.casefold().split())
+        target_phrases = []
+        for pattern in (
+            r"(?:把|将)?(.+?)(?:替换为|替换成|换成)",
+            r"(?:replace)(.+?)(?:with)",
+            r"(?:删除|删掉|删去|移除|去掉|不去|取消)(.+?)(?:[，,。；;]|$)",
+            r"(?:remove|delete)(.+?)(?:[,.;]|$)",
+        ):
+            target_phrases.extend(re.findall(pattern, normalized_instruction))
+        result = set()
+        for stop in stops:
+            normalized_name = "".join(stop.place_name.casefold().split())
+            normalized_id = stop.place_id.casefold()
+            if any(
+                (normalized_name and normalized_name in phrase) or normalized_id in phrase
+                for phrase in target_phrases
+            ):
+                result.add(stop.place_id)
+        return result
+
+    def _validate_protected_stops(self, base: ItinerarySnapshot, days: list[PlannedDayInput]) -> None:
+        """Keep visited, in-progress, and locked stops fixed while planning the remainder."""
+        protected = [
+            stop for stop in base.stops
+            if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS} or stop.is_locked
+        ]
+        if not protected:
+            return
+        requested = [stop.place_id for day in days for stop in day.stops]
+        positions = {place_id: index for index, place_id in enumerate(requested)}
+        missing = [stop.place_id for stop in protected if stop.place_id not in positions]
+        if missing:
+            raise ItineraryInvariantError("Visited, in-progress, or locked places must remain in the itinerary.")
+        protected_positions = [positions[stop.place_id] for stop in protected]
+        if protected_positions != sorted(protected_positions):
+            raise ItineraryInvariantError("Visited, in-progress, or locked places must keep their existing order.")
+        dates = {
+            stop.place_id: day.date
+            for day in days
+            for stop in day.stops
+        }
+        for stop in protected:
+            original_date = self._stop_date(base, stop.place_id)
+            if original_date and dates[stop.place_id].isoformat() != str(original_date):
+                raise ItineraryInvariantError("Visited, in-progress, or locked places must remain on their original dates.")
+        self._validate_visited_prefix(
+            days,
+            {stop.place_id for stop in base.stops if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS}},
+        )
+
+    @staticmethod
+    def _validate_visited_prefix(days: list[PlannedDayInput], visited_place_ids: set[str]) -> None:
+        ordered_ids = [stop.place_id for day in days for stop in day.stops]
+        visited_positions = [
+            index for index, place_id in enumerate(ordered_ids)
+            if place_id in visited_place_ids
+        ]
+        if not visited_positions:
+            return
+        last_visited_index = max(visited_positions)
+        if any(place_id not in visited_place_ids for place_id in ordered_ids[:last_visited_index]):
+            raise ItineraryInvariantError(
+                "Visited places must form a continuous prefix before the last visited place."
+            )
+
     def _preserve_stop_state(self, base, planned_stops, place_records):
         previous = {item.place_id: item for item in base.stops}
         result = []
@@ -631,6 +873,87 @@ class ItineraryRevisionWorkflow:
             for left, right in zip(day.get("stops", []), day.get("stops", [])[1:])
         ]
 
+    @classmethod
+    def _expected_route_pairs(cls, daily_plan, travel_preference: str):
+        """Only walking plans require measured route legs in this workflow."""
+        return cls._daily_pairs(daily_plan) if travel_preference == "walking" else []
+
+    @staticmethod
+    def _normalize_route_days(raw_days: list[dict[str, Any]], original_days: list[PlannedDayInput]) -> list[PlannedDayInput]:
+        """Merge edited days onto the existing date range and restore known fields."""
+        if not isinstance(raw_days, list) or not raw_days:
+            raise ValueError("Route Agent must provide a dated days plan.")
+        if any(not isinstance(item, dict) for item in raw_days):
+            raise ValueError("Every Route Agent day must be an object with a date.")
+        source_by_date = {item.date.isoformat(): item for item in original_days}
+        raw_by_date: dict[str, dict[str, Any]] = {}
+        for raw_day in raw_days:
+            date_value = str(raw_day.get("date", ""))
+            if date_value not in source_by_date:
+                raise ValueError(f"Route Agent returned a date outside the current trip: {date_value or 'missing'}.")
+            if date_value in raw_by_date:
+                raise ValueError(f"Route Agent returned duplicate day {date_value}.")
+            raw_by_date[date_value] = raw_day
+        normalized: list[PlannedDayInput] = []
+        for source_day in original_days:
+            date_value = source_day.date.isoformat()
+            raw_day = raw_by_date.get(date_value)
+            if raw_day is None:
+                normalized.append(source_day)
+                continue
+            source_stops = {
+                stop.place_id: stop for stop in source_day.stops
+            }
+            normalized_stops: list[dict[str, Any]] = []
+            raw_stops = raw_day.get("stops", [
+                stop.model_dump(mode="json") for stop in source_day.stops
+            ])
+            if not isinstance(raw_stops, list):
+                raise ValueError(f"Route Agent stops for {date_value} must be a list.")
+            for stop_index, raw_stop in enumerate(raw_stops):
+                if not isinstance(raw_stop, dict):
+                    raise ValueError(f"Every Route Agent stop for {date_value} must be an object.")
+                place_id = raw_stop.get("place_id")
+                source_stop = source_stops.get(place_id)
+                if source_stop is None and stop_index < len(source_day.stops):
+                    source_stop = source_day.stops[stop_index]
+                stop = {
+                    "place_id": place_id or (source_stop.place_id if source_stop else None),
+                    "arrival_time": raw_stop.get("arrival_time") or (
+                        source_stop.arrival_time if source_stop else "09:00"
+                    ),
+                    "visit_duration_min": raw_stop.get("visit_duration_min") if raw_stop.get("visit_duration_min") is not None else (
+                        source_stop.visit_duration_min if source_stop else 60
+                    ),
+                    "notes": raw_stop.get("notes") or (source_stop.notes if source_stop else "建议安排"),
+                }
+                if stop["place_id"]:
+                    normalized_stops.append(stop)
+            normalized.append(PlannedDayInput.model_validate({
+                "date": date_value,
+                "theme": raw_day.get("theme") or source_day.theme,
+                "overview": raw_day.get("overview") or source_day.overview,
+                "stops": normalized_stops,
+                "notes": raw_day.get("notes") if raw_day.get("notes") is not None else source_day.notes,
+            }))
+        return normalized
+
+    @staticmethod
+    def _preserve_protected_prefix(base: ItinerarySnapshot, days: list[PlannedDayInput]) -> list[PlannedDayInput]:
+        """Keep completed or in-progress stops at their existing prefix positions."""
+        protected_ids = [
+            stop.place_id for stop in base.stops
+            if stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS}
+        ]
+        if not protected_ids or len(days) != 1:
+            return days
+        day = days[0]
+        by_id = {stop.place_id: stop for stop in day.stops}
+        base_by_id = {stop.place_id: stop for stop in base.stops}
+        protected = [by_id.get(place_id) or base_by_id[place_id] for place_id in protected_ids]
+        remaining = [stop for stop in day.stops if stop.place_id not in set(protected_ids)]
+        return [day.model_copy(update={"stops": [*protected, *remaining]})]
+
     @staticmethod
     def _planned_itinerary(stops, route_segments, is_mock):
         from city_quest.services.route_planning import PlannedItinerary
@@ -646,7 +969,18 @@ class ItineraryRevisionWorkflow:
     def _base_days(base: ItinerarySnapshot) -> list[PlannedDayInput]:
         if base.daily_plan:
             return [PlannedDayInput.model_validate({
-                key: day[key] for key in ("date", "theme", "overview", "stops", "notes") if key in day
+                "date": day["date"],
+                "theme": day.get("theme", "行程调整"),
+                "overview": day.get("overview", "根据当前行程重新安排。"),
+                "stops": [
+                    {
+                        key: stop[key]
+                        for key in ("place_id", "arrival_time", "visit_duration_min", "notes")
+                        if key in stop
+                    }
+                    for stop in day.get("stops", [])
+                ],
+                "notes": day.get("notes", ""),
             }) for day in base.daily_plan]
         day_date = date.today()
         return [PlannedDayInput(
@@ -663,7 +997,7 @@ class ItineraryRevisionWorkflow:
 
     @staticmethod
     def _stop_date(base, place_id):
-        for day in base.daily_plan:
+        for day in base.daily_plan or []:
             if any(stop.get("place_id") == place_id for stop in day.get("stops", [])):
                 return day.get("date")
         return None

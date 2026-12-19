@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Clock3, Footprints, MapPin, Route as RouteIcon } from "lucide-react";
 import { Link } from "react-router-dom";
 import { api } from "../api/client";
-import type { Place } from "../api/types";
+import type { Itinerary, Place } from "../api/types";
 import { AmapView } from "../map/AmapView";
 import { Card, EmptyState, PageTitle, StatusPill } from "../components/Layout";
 import { useCityQuest } from "../App";
@@ -12,6 +12,19 @@ export function RoutePage() {
   const [places, setPlaces] = useState<Place[]>([]);
   const itinerary = state.itinerary;
   const cityId = itinerary?.planning_request?.destination_city_id || "changsha";
+  useEffect(() => {
+    void state.refresh().catch(() => undefined);
+  }, []);
+  useEffect(() => {
+    if (!state.itinerary) return;
+    const itineraryId = state.itinerary.itinerary_id;
+    void Promise.all([api.itinerary(itineraryId), api.itineraryHistory(itineraryId)])
+      .then(([current, history]) => {
+        state.setItinerary(current);
+        state.setCandidate(history.find((version) => version.status === "candidate") || null);
+      })
+      .catch(() => undefined);
+  }, [state.itinerary?.itinerary_id]);
   useEffect(() => {
     if (!itinerary) return;
     void api.listPlaces(cityId).then(setPlaces).catch(() => undefined);
@@ -40,6 +53,9 @@ export function RoutePage() {
   const durationText = knownDurationSegments
     ? `${knownDurationSegments < (itinerary?.route_segments.length || 0) ? "部分数据 · " : ""}${Math.round(duration / 60)} 分钟`
     : "尚未获取路线数据";
+  const coloredRoute = itinerary
+    ? colorRoutesByStopStatus(itinerary.route_segments, itinerary.stops)
+    : [];
   return (
     <div className="workspace-page">
       <PageTitle
@@ -109,7 +125,7 @@ export function RoutePage() {
               </div>
               {itinerary.route_segments.map((segment, index) => (
                 <div
-                  className="route-leg"
+                  className={`route-leg ${coloredRoute[index]?.route_status || "upcoming"}`}
                   key={`${segment.from_place_id}-${segment.to_place_id}`}
                 >
                   <Footprints size={15} />
@@ -120,6 +136,7 @@ export function RoutePage() {
                       : "尚未获取路线距离"}
                   </strong>
                   <small>
+                    {coloredRoute[index]?.route_status === "completed" ? "已完成路线 · " : "未完成路线 · "}
                     {segment.duration_s != null
                       ? `${Math.round(segment.duration_s / 60)} 分钟`
                       : "尚未获取路线耗时"}
@@ -142,9 +159,13 @@ export function RoutePage() {
               </div>
               <MapPin size={17} />
             </div>
+            <div className="route-legend" aria-label="路线状态图例">
+              <span><i className="route-legend-swatch completed" />已完成路线</span>
+              <span><i className="route-legend-swatch upcoming" />未完成路线</span>
+            </div>
             <AmapView
               places={routePlaces}
-              route={itinerary.route_segments}
+              route={coloredRoute}
               fitToContent
             />
           </section>
@@ -152,4 +173,18 @@ export function RoutePage() {
       )}
     </div>
   );
+}
+
+function colorRoutesByStopStatus(
+  route: Itinerary["route_segments"],
+  stops: Itinerary["stops"],
+) {
+  const statuses = new Map(stops.map((stop) => [stop.place_id, stop.status]));
+  return route.map((segment) => ({
+    ...segment,
+    route_status: statuses.get(segment.from_place_id) === "completed"
+      && statuses.get(segment.to_place_id) === "completed"
+      ? "completed" as const
+      : "upcoming" as const,
+  }));
 }

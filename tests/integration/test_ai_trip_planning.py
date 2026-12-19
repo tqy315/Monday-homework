@@ -461,7 +461,14 @@ def test_ai_trip_api_runs_loop_and_returns_confirmable_multiday_candidate(migrat
         }
         assert {"discovery_agent", "route_agent"}.issubset(reviewed_actors)
         super_agent_requests = [request for request in llm.requests if request.agent_name == "super_agent"]
-        assert len(super_agent_requests) == 3
+        assert len(super_agent_requests) == 2
+        critic_events = [
+            event for event in result["workflow"]["loop_trace"]["events"]
+            if event["event_type"] == "critic_completed"
+        ]
+        assert len(critic_events) == 1
+        assert critic_events[0]["iteration"] == route_execution["iteration"]
+        assert critic_events[0]["status"] == "accepted"
         discovery_contract = super_agent_requests[0].context["context"]["agent_argument_contracts"]["discovery_agent"]
         assert discovery_contract["required"] == ["topics"]
         assert discovery_contract["topics"]["max_items"] == 2

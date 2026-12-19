@@ -110,6 +110,7 @@ export type RouteSegment = {
   coordinate_system: string | null;
   provider_name?: string;
   is_mock?: boolean;
+  route_status?: "completed" | "upcoming";
 };
 
 export type Itinerary = {

@@ -58,31 +58,8 @@ class ExplorationCatalogService:
         if row is None:
             if not saved:
                 raise ApplicationError(ErrorCode.NO_RESULTS, "The place is not saved in this exploration.", status_code=404)
-            place_row = self.session.get(Place, place_id)
-            if place_row is None or not place_row.is_active:
-                raise ApplicationError(ErrorCode.NO_RESULTS, "The place does not exist.", status_code=404)
-            if _canonical_city_id(place_row.city_id) != _canonical_city_id(exploration.city_id):
-                raise ApplicationError(ErrorCode.NO_RESULTS, "The place is outside this exploration city.", status_code=422)
-            point = self._place_point(exploration, place_row)
-            now = datetime.now(timezone.utc)
-            batch = PlaceDiscoveryBatch(
-                id=str(uuid4()), exploration_id=exploration_id,
-                center_longitude=point["longitude"], center_latitude=point["latitude"],
-                coordinate_system=point["coordinate_system"], search_radius_m=0,
-                provider_name=place_row.provider_name, position_source="search_result",
-                is_mock=place_row.source_type == "demo", searched_at=now,
-            )
-            self.session.add(batch)
-            self.session.flush()
-            row = PlaceDiscovery(
-                id=str(uuid4()), exploration_id=exploration_id,
-                discovery_batch_id=batch.id, place_id=place_id,
-                discovered_at=now, discovery_longitude=point["longitude"],
-                discovery_latitude=point["latitude"], coordinate_system=point["coordinate_system"],
-                search_radius_m=0, discovery_source="search_result", status="discovered",
-                is_saved=True,
-            )
-            self.session.add(row)
+            row = self.ensure_discovered_place(exploration_id, place_id)
+            row.is_saved = True
             self.session.commit()
             self.session.refresh(row)
         else:
@@ -101,6 +78,40 @@ class ExplorationCatalogService:
             is_mock=bool(self.session.get(PlaceDiscoveryBatch, row.discovery_batch_id).is_mock),
             is_saved=row.is_saved,
         )
+
+    def ensure_discovered_place(self, exploration_id: str, place_id: str) -> PlaceDiscovery:
+        """Create a search-result discovery when a valid Place enters this exploration."""
+        exploration = self._require_exploration(exploration_id)
+        row = self.discoveries.get_discovery(exploration_id, place_id)
+        if row is not None:
+            return row
+        place_row = self.session.get(Place, place_id)
+        if place_row is None or not place_row.is_active:
+            raise ApplicationError(ErrorCode.NO_RESULTS, "The place does not exist.", status_code=404)
+        if _canonical_city_id(place_row.city_id) != _canonical_city_id(exploration.city_id):
+            raise ApplicationError(ErrorCode.NO_RESULTS, "The place is outside this exploration city.", status_code=422)
+        point = self._place_point(exploration, place_row)
+        now = datetime.now(timezone.utc)
+        batch = PlaceDiscoveryBatch(
+            id=str(uuid4()), exploration_id=exploration_id,
+            center_longitude=point["longitude"], center_latitude=point["latitude"],
+            coordinate_system=point["coordinate_system"], search_radius_m=0,
+            provider_name=place_row.provider_name, position_source="search_result",
+            is_mock=place_row.source_type == "demo", searched_at=now,
+        )
+        self.session.add(batch)
+        self.session.flush()
+        row = PlaceDiscovery(
+            id=str(uuid4()), exploration_id=exploration_id,
+            discovery_batch_id=batch.id, place_id=place_id,
+            discovered_at=now, discovery_longitude=point["longitude"],
+            discovery_latitude=point["latitude"], coordinate_system=point["coordinate_system"],
+            search_radius_m=0, discovery_source="search_result", status="discovered",
+            is_saved=False,
+        )
+        self.session.add(row)
+        self.session.flush()
+        return row
     @staticmethod
     def _place_point(exploration: ExplorationSession, place: Place) -> dict[str, object]:
         if place.longitude is not None and place.latitude is not None and place.coordinate_system:

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from city_quest.core.errors import ErrorCode, ProviderError
-from city_quest.db.models.itinerary import ItineraryStop, ItineraryVersion
+from city_quest.db.models.itinerary import ItineraryStop, ItineraryVersion, RouteSegment
 from city_quest.db.models.place import Place
 from city_quest.domain.coordinates import CoordinateSystem
 from city_quest.domain.itinerary import (
@@ -52,6 +52,7 @@ class RoutePlanningService:
         self.session = session
         self.provider = provider
         self.calculate_route = calculate_route or provider.calculate_route
+        self._reused_route_pairs_by_task: dict[str, set[tuple[str, str]]] = {}
 
     async def plan_initial(
         self,
@@ -97,9 +98,49 @@ class RoutePlanningService:
         order = [*original[:insertion], StopSpec(place_id=place_id), *original[insertion:]]
         if any(order[index].place_id != original[index].place_id for index in fixed_positions):
             raise ItineraryInvariantError("No insertion position satisfies protected stop positions")
+        existing_route_rows = list(self.session.scalars(select(RouteSegment).where(
+            RouteSegment.itinerary_version_id == version.id,
+        ).order_by(RouteSegment.sequence_number)))
+        original_by_sequence = {index + 1: stop.place_id for index, stop in enumerate(original)}
+        preserved_segments = []
+        for row in existing_route_rows:
+            from_place_id = original_by_sequence.get(row.sequence_number)
+            to_place_id = original_by_sequence.get(row.sequence_number + 1)
+            if from_place_id is None or to_place_id is None:
+                continue
+            if row.geometry is None or row.distance_m is None or row.duration_s is None or not row.coordinate_system or not row.provider_name:
+                continue
+            preserved_segments.append(RouteSegmentSpec(
+                from_place_id=from_place_id,
+                to_place_id=to_place_id,
+                travel_mode="walking",
+                distance_m=row.distance_m,
+                duration_s=row.duration_s,
+                geometry=[Coordinates.model_validate(point) for point in row.geometry],
+                coordinate_system=row.coordinate_system,
+                provider_name=row.provider_name,
+                is_mock=row.is_mock,
+            ))
+        protected_ids = {
+            stop.place_id for stop in original
+            if stop.is_locked or stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS}
+        }
+        self._reused_route_pairs_by_task[task_id] = {
+            (segment.from_place_id, segment.to_place_id)
+            for segment in preserved_segments
+            if segment.from_place_id in protected_ids and segment.to_place_id in protected_ids
+        }
         return await self._measure_order(
-            order, request_id=request_id, correlation_id=correlation_id, task_id=task_id,
+            order,
+            request_id=request_id,
+            correlation_id=correlation_id,
+            task_id=task_id,
+            protected_place_ids={stop.place_id for stop in original if stop.is_locked or stop.status in {StopStatus.COMPLETED, StopStatus.IN_PROGRESS}},
+            preserved_route_segments=preserved_segments,
         )
+
+    def reused_route_pairs_for_task(self, task_id: str) -> set[tuple[str, str]]:
+        return set(self._reused_route_pairs_by_task.get(task_id, set()))
 
     async def plan_remaining(
         self,
@@ -195,13 +236,35 @@ class RoutePlanningService:
         request_id: str,
         correlation_id: str,
         task_id: str,
+        protected_place_ids: set[str] | None = None,
+        preserved_route_segments: list[RouteSegmentSpec] | None = None,
     ) -> PlannedItinerary:
         places = self._places([stop.place_id for stop in stops])
+        protected_ids = protected_place_ids or set()
+        preserved_by_pair = {
+            (segment.from_place_id, segment.to_place_id): segment
+            for segment in (preserved_route_segments or [])
+        }
         legs: list[RouteSegmentSpec] = []
         total_distance = 0.0
         total_duration = 0.0
         is_mock = False
         for origin, destination in zip(stops, stops[1:]):
+            preserved = preserved_by_pair.get((origin.place_id, destination.place_id))
+            is_protected_leg = (
+                origin.place_id in protected_ids
+                and destination.place_id in protected_ids
+            )
+            if is_protected_leg and preserved is None:
+                raise ItineraryInvariantError(
+                    "A visited route leg is missing complete Provider evidence and cannot be recalculated."
+                )
+            if is_protected_leg:
+                legs.append(preserved)
+                total_distance += preserved.distance_m
+                total_duration += preserved.duration_s
+                is_mock = is_mock or preserved.is_mock
+                continue
             origin_place = places[origin.place_id]
             destination_place = places[destination.place_id]
             if origin_place.longitude is None or origin_place.latitude is None or destination_place.longitude is None or destination_place.latitude is None:

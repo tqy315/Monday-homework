@@ -191,6 +191,7 @@ export const api = {
     expectedRevision: number,
     baseVersionNumber: number,
     instruction: string,
+    explorationId?: string,
   ) =>
     request<WorkflowResult>(
       `/api/v1/itineraries/${encodeURIComponent(id)}/revisions/ai`,
@@ -199,6 +200,7 @@ export const api = {
         expected_revision: expectedRevision,
         base_version_number: baseVersionNumber,
         instruction,
+        exploration_id: explorationId || null,
       }),
       200000,
     ),
@@ -210,6 +212,7 @@ export const api = {
       stops: Omit<DailyPlan["stops"][number], "schedule_is_suggestion">[];
     })[],
     explorationId?: string,
+    visitedPlaceIds: string[] = [],
   ) =>
     request<WorkflowResult>(
       `/api/v1/itineraries/${encodeURIComponent(id)}/revisions/manual`,
@@ -219,7 +222,9 @@ export const api = {
         base_version_number: baseVersionNumber,
         exploration_id: explorationId || null,
         days,
+        visited_place_ids: visitedPlaceIds,
       }),
+      200000,
     ),
   itinerary: (id: string) =>
     request<Itinerary>(`/api/v1/itineraries/${encodeURIComponent(id)}`),
@@ -240,6 +245,7 @@ export const api = {
         expected_revision: revision,
         exploration_id: explorationId || null,
       }),
+      200000,
     ),
   confirmItinerary: (
     id: string,
@@ -248,6 +254,11 @@ export const api = {
   ) =>
     request<Itinerary>(
       `/api/v1/itineraries/${encodeURIComponent(id)}/${action}`,
+      json({ actor_id: "local-explorer", expected_revision: revision }),
+    ),
+  archiveItinerary: (id: string, revision: number) =>
+    request<Itinerary>(
+      `/api/v1/itineraries/${encodeURIComponent(id)}/archive`,
       json({ actor_id: "local-explorer", expected_revision: revision }),
     ),
 };

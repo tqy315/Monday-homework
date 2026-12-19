@@ -296,6 +296,27 @@ class SuperAgentOrchestrator:
                         break
                     state.current_context["revision_intent"] = latest_decision.revision_intent.model_dump(mode="json")
                     task.context["revision_intent"] = latest_decision.revision_intent.model_dump(mode="json")
+                    if latest_decision.revision_intent.modification_type == "add_stop":
+                        planning_request = task.context.get("planning_request") or {}
+                        pace = str(planning_request.get("pace", "moderate"))
+                        max_stops = {"relaxed": 3, "moderate": 4, "packed": 5}.get(pace, 4)
+                        target_date = latest_decision.revision_intent.target_date
+                        full_days = []
+                        for day in task.context.get("daily_plan", []):
+                            day_date = day.get("date") if isinstance(day, dict) else day.date.isoformat()
+                            stop_count = len(day.get("stops", [])) if isinstance(day, dict) else len(day.stops)
+                            if target_date is None or str(day_date) == target_date:
+                                full_days.append(stop_count >= max_stops)
+                        if full_days and all(full_days):
+                            revised_intent = latest_decision.revision_intent.model_copy(update={
+                                "clarification_required": True,
+                                "clarification_questions": [
+                                    f"{target_date or '目标日期'} 已达到 {pace} 节奏每天最多 {max_stops} 个地点。",
+                                    "请指定要替换的现有地点，或确认调整节奏/日期后再添加新地点。",
+                                ],
+                            })
+                            state.current_context["revision_intent"] = revised_intent.model_dump(mode="json")
+                            task.context["revision_intent"] = revised_intent.model_dump(mode="json")
                 self._event(
                     state, AgentLoopEventType.DECISION_COMPLETED, "super_agent", "succeeded",
                     latest_decision.rationale,
@@ -481,7 +502,10 @@ class SuperAgentOrchestrator:
                 if state.status in {AgentLoopStatus.CANCELLED, AgentLoopStatus.TIMED_OUT}:
                     break
                 state.current_context["last_observation"] = _bounded_text(execution_result.summary, 1_200)
-                if execution_result.status == "succeeded" and not task.review_successful_actions_immediately:
+                should_review_successful_action = task.review_successful_actions_immediately or (
+                    task.finish_after_approved_action and execution_result.actor == "route_agent"
+                )
+                if execution_result.status == "succeeded" and not should_review_successful_action:
                     self._event(
                         state, AgentLoopEventType.ITERATION_COMPLETED,
                         "super_agent", "continued",
@@ -496,6 +520,17 @@ class SuperAgentOrchestrator:
                     cancel_event=cancel_event,
                 )
                 if state.status in {AgentLoopStatus.CANCELLED, AgentLoopStatus.TIMED_OUT}:
+                    break
+                if (
+                    task.finish_after_approved_action
+                    and execution_result.status == "succeeded"
+                    and execution_result.actor == "route_agent"
+                    and prior_critic is not None
+                    and prior_critic.accepted
+                    and state.critic_review_status == CriticReviewStatus.APPROVED
+                ):
+                    state.final_result = _safe_data(execution_result.result)
+                    self._terminate(state, AgentLoopStatus.SUCCEEDED, AgentLoopTerminalReason.SUCCESS)
                     break
                 provider_failure = execution_result.result.get("provider_failure")
                 if (
@@ -912,6 +947,8 @@ class SuperAgentOrchestrator:
         cancel_event: asyncio.Event | None,
         proposed_finish: dict[str, Any] | None = None,
     ) -> WorkflowReview | None:
+        previous_review = state.critic_review
+        previous_review_status = state.critic_review_status
         state.critic_review_status = CriticReviewStatus.NOT_REVIEWED
         state.critic_review = None
         state.critic_error_code = None
@@ -950,6 +987,14 @@ class SuperAgentOrchestrator:
         started = time.perf_counter()
         safe_results = [_critic_execution(item) for item in state.execution_results[-4:]]
         if proposed_finish is not None:
+            if previous_review is not None:
+                safe_results.append({
+                    "actor": "workflow_critic_agent",
+                    "action": "review",
+                    "status": previous_review_status.value,
+                    "summary": "A previous Critic review was completed for the current execution evidence.",
+                    "result": previous_review.model_dump(mode="json"),
+                })
             safe_results.append({
                 "actor": "super_agent",
                 "action": "finish",

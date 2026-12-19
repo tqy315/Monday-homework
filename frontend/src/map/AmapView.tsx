@@ -231,7 +231,7 @@ export function AmapView({
               const point = mapPoint(value);
               return [point.longitude, point.latitude];
             }),
-            strokeColor: "#6056e9",
+            strokeColor: segment.route_status === "completed" ? "#2e9a78" : "#6056e9",
             strokeWeight: 5,
             strokeOpacity: 0.88,
             lineJoin: "round",

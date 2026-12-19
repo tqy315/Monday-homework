@@ -52,6 +52,20 @@ function canonicalCityId(value: string | undefined): string {
   return normalized === "长沙" || normalized === "changsha" ? "changsha" : normalized || "changsha";
 }
 
+function colorRoutesByStopStatus(
+  route: Itinerary["route_segments"],
+  stops: { place_id: string; status: string }[],
+) {
+  const statuses = new Map(stops.map((stop) => [stop.place_id, stop.status]));
+  return route.map((segment) => ({
+    ...segment,
+    route_status: statuses.get(segment.from_place_id) === "completed"
+      && statuses.get(segment.to_place_id) === "completed"
+      ? "completed" as const
+      : "upcoming" as const,
+  }));
+}
+
 export function ItineraryPage() {
   const state = useCityQuest();
   const navigate = useNavigate();
@@ -68,6 +82,8 @@ export function ItineraryPage() {
   const [editDays, setEditDays] = useState<DailyPlan[]>([]);
   const [manualStatus, setManualStatus] = useState("");
   const [editBaseline, setEditBaseline] = useState("");
+  const [visitedPlaceIds, setVisitedPlaceIds] = useState<string[]>([]);
+  const [visitedBaseline, setVisitedBaseline] = useState("");
   const [interests, setInterests] = useState(["历史文化", "自然风光", "博物馆"]);
   const [customInterests, setCustomInterests] = useState("");
   const [pace, setPace] = useState<TripPlanningRequest["pace"]>("moderate");
@@ -79,17 +95,31 @@ export function ItineraryPage() {
   const candidate = state.candidate;
   const candidateDays = candidate?.daily_plan || [];
   const editBase = candidate || state.itinerary;
+  const travelPreferenceLabel = {
+    walking: "步行",
+    public_transport: "公共交通",
+    driving: "驾车",
+    mixed: "混合交通",
+  }[travelPreference];
   const selectedMapDay = candidateDays.find((day) => day.date === candidateMapDate) || candidateDays[0];
   useEffect(() => {
     if (editBase) {
       const nextDays = daysForEditing(editBase);
+      const nextVisited = editBase.stops
+        .filter((stop) => stop.status === "completed" || stop.status === "in_progress")
+        .map((stop) => stop.place_id)
+        .sort();
       setEditDays(nextDays);
       setEditBaseline(JSON.stringify(nextDays));
+      setVisitedPlaceIds(nextVisited);
+      setVisitedBaseline(JSON.stringify(nextVisited));
       setManualStatus("");
     }
   }, [editBase?.itinerary_version_id]);
   const hasUnsavedEdits =
-    JSON.stringify(editDays) !== editBaseline || revisionPrompt.trim().length > 0;
+    JSON.stringify(editDays) !== editBaseline
+    || JSON.stringify([...visitedPlaceIds].sort()) !== visitedBaseline
+    || revisionPrompt.trim().length > 0;
   const exitToExplore = () => {
     if (hasUnsavedEdits && !window.confirm("放弃本次未保存的编辑内容？")) return;
     navigate("/explore", {
@@ -107,10 +137,30 @@ export function ItineraryPage() {
     if (!hasUnsavedEdits || !editBase) return;
     if (!window.confirm("放弃本次未保存的编辑内容？")) return;
     const nextDays = daysForEditing(editBase);
+    const nextVisited = editBase.stops
+      .filter((stop) => stop.status === "completed" || stop.status === "in_progress")
+      .map((stop) => stop.place_id)
+      .sort();
     setEditDays(nextDays);
     setEditBaseline(JSON.stringify(nextDays));
+    setVisitedPlaceIds(nextVisited);
+    setVisitedBaseline(JSON.stringify(nextVisited));
     setRevisionPrompt("");
     setManualStatus("已放弃本地编辑，服务端行程未改变。");
+  };
+  const archiveCurrentItinerary = async () => {
+    if (!state.itinerary) return;
+    if (!window.confirm("结束当前行程？结束后可以开始新的行程，当前行程历史和轨迹会保留。")) return;
+    const archived = await state.run(() => api.archiveItinerary(
+      state.itinerary!.itinerary_id,
+      state.itinerary!.state_revision,
+    ));
+    if (archived) {
+      state.setItinerary(null);
+      state.setCandidate(null);
+      state.setWorkflow(null);
+      setManualStatus("");
+    }
   };
   useEffect(() => {
     const cityId = canonicalCityId(editBase?.planning_request?.destination_city_id);
@@ -137,6 +187,14 @@ export function ItineraryPage() {
     ],
     [places, state.discoveries],
   );
+  const savedPlaces = useMemo(() => {
+    const savedIds = new Set(
+      state.discoveries
+        .filter((item) => item.is_saved)
+        .map((item) => item.place.id),
+    );
+    return allPlaces.filter((place) => savedIds.has(place.id));
+  }, [allPlaces, state.discoveries]);
   const placeName = (id: string) =>
     allPlaces.find((place) => place.id === id)?.name ||
     candidate?.stops.find((stop) => stop.place_id === id)?.place_name ||
@@ -259,6 +317,7 @@ export function ItineraryPage() {
         state.itinerary!.state_revision,
         editBase.version_number,
         revisionPrompt.trim(),
+        state.exploration?.session_id,
       ),
       (workflow) => {
         state.setWorkflow(workflow);
@@ -284,12 +343,13 @@ export function ItineraryPage() {
           notes: day.notes,
           stops: day.stops.map((stop) => ({
             place_id: stop.place_id,
-            arrival_time: stop.arrival_time,
+            arrival_time: "09:00",
             visit_duration_min: stop.visit_duration_min,
             notes: stop.notes,
           })),
         })),
         state.exploration?.session_id,
+        visitedPlaceIds,
       ),
       (workflow) => {
         state.setWorkflow(workflow);
@@ -297,7 +357,7 @@ export function ItineraryPage() {
       },
     );
     if (response) {
-      setManualStatus(response.candidate ? "候选版本已生成，活动行程尚未改变。" : "未创建候选版本。");
+      setManualStatus(response.candidate ? "已根据真实步行路线自动安排时间，候选版本已生成。" : "未创建候选版本。");
       if (response.candidate) await state.refresh().catch(() => undefined);
     }
   };
@@ -346,6 +406,9 @@ export function ItineraryPage() {
               >
                 搜索并加入地点
               </Link>
+              <button className="button secondary" onClick={() => void archiveCurrentItinerary()}>
+                结束当前行程
+              </button>
             </div>
           )
         }
@@ -402,7 +465,7 @@ export function ItineraryPage() {
               <div>
                 <h2>手动选择地点</h2>
                 <p className="small muted-text">
-                  现有手动创建入口仍可用于明确选择已知地点。
+                  手动建行程只显示你已收藏的地点。
                 </p>
               </div>
               <StatusPill>{selected.length} 已选</StatusPill>
@@ -415,14 +478,14 @@ export function ItineraryPage() {
                 maxLength={300}
               />
             </label>
-            {allPlaces.length === 0 ? (
+            {savedPlaces.length === 0 ? (
               <EmptyState
-                title="没有可选择的地点"
-                detail="先在探索页搜索地点，或等待周边发现结果。"
+                title="暂无收藏地点"
+                detail="先在探索页收藏地点，再回来创建手动行程。"
               />
             ) : (
               <div className="selectable-list">
-                {allPlaces.map((place) => (
+                {savedPlaces.map((place) => (
                   <label className="selectable-place" key={place.id}>
                     <input
                       type="checkbox"
@@ -463,7 +526,7 @@ export function ItineraryPage() {
             </h2>
             <div className="planning-fact">
               <span>交通方式</span>
-              <strong>步行</strong>
+              <strong>{travelPreferenceLabel}</strong>
             </div>
             <div className="planning-fact">
               <span>路线来源</span>
@@ -532,7 +595,7 @@ export function ItineraryPage() {
                   <span className="eyebrow">手动行程编辑</span>
                   <h2>调整地点与每日安排</h2>
                 </div>
-                <small className="muted-text">编辑基准 #{editBase?.version_number}</small>
+                <small className="muted-text">编辑基准 #{editBase?.version_number} · 到达时间由路线自动安排</small>
               </div>
               {editDays.map((day, dayIndex) => (
                 <section className="manual-edit-day" key={day.date}>
@@ -556,12 +619,29 @@ export function ItineraryPage() {
                         <div className="manual-stop-copy">
                           <strong>{placeName(stop.place_id)}</strong>
                           <div className="manual-stop-time">
-                            <label>到达<input type="time" disabled={protectedStop} value={stop.arrival_time} onChange={(event) => setEditDays((current) => current.map((item, index) => index === dayIndex ? { ...item, stops: item.stops.map((value, row) => row === stopIndex ? { ...value, arrival_time: event.target.value } : value) } : item))} /></label>
+                            <span className="small muted-text">到达时间将根据真实步行路线自动安排</span>
                             <label>停留分钟<input type="number" min={15} max={480} step={15} disabled={protectedStop} value={stop.visit_duration_min} onChange={(event) => setEditDays((current) => current.map((item, index) => index === dayIndex ? { ...item, stops: item.stops.map((value, row) => row === stopIndex ? { ...value, visit_duration_min: Number(event.target.value) } : value) } : item))} /></label>
                           </div>
                           {protectedStop && <small>{saved?.status}{saved?.is_locked ? " · 锁定" : ""}</small>}
                         </div>
                         <div className="manual-stop-actions">
+                          <label>
+                            参观状态
+                            <select
+                              aria-label={`${placeName(stop.place_id)}参观状态`}
+                              disabled={protectedStop}
+                              value={visitedPlaceIds.includes(stop.place_id) ? "visited" : "unvisited"}
+                              onChange={(event) => setVisitedPlaceIds((current) => {
+                                if (event.target.value === "visited") {
+                                  return current.includes(stop.place_id) ? current : [...current, stop.place_id];
+                                }
+                                return current.filter((id) => id !== stop.place_id);
+                              })}
+                            >
+                              <option value="unvisited">未参观</option>
+                              <option value="visited">已参观</option>
+                            </select>
+                          </label>
                           <button className="button secondary compact" disabled={protectedStop || stopIndex === 0} onClick={() => moveEditedStop(dayIndex, stopIndex, -1)}>上移</button>
                           <button className="button secondary compact" disabled={protectedStop || stopIndex === day.stops.length - 1} onClick={() => moveEditedStop(dayIndex, stopIndex, 1)}>下移</button>
                           <select
@@ -670,11 +750,15 @@ export function ItineraryPage() {
                       </label>
                       <AmapView
                         places={allPlaces.filter((place) => selectedMapDay?.stops.some((stop) => stop.place_id === place.id))}
-                        route={candidate.route_segments.filter((leg) => {
+                        route={colorRoutesByStopStatus(candidate.route_segments.filter((leg) => {
                           const ids = new Set(selectedMapDay?.stops.map((stop) => stop.place_id) || []);
                           return ids.has(leg.from_place_id) && ids.has(leg.to_place_id);
-                        })}
+                        }), candidate.stops)}
                       />
+                      <div className="route-legend" aria-label="路线状态图例">
+                        <span><i className="route-legend-swatch completed" />已完成路线</span>
+                        <span><i className="route-legend-swatch upcoming" />未完成路线</span>
+                      </div>
                     </div>
                     {renderDays(candidateDays)}
                   </>

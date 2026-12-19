@@ -151,6 +151,7 @@ class AgentTask(BaseModel):
     timeout_seconds: float = Field(default=30, gt=0, le=300)
     requires_revision_intent: bool = False
     review_successful_actions_immediately: bool = True
+    finish_after_approved_action: bool = False
 
 
 class ToolCallPlan(BaseModel):

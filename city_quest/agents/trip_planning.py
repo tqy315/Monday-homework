@@ -404,11 +404,14 @@ class AITripPlanningWorkflow:
                 "accepting a final result, verify every scheduled ID is in selected_places and provider_places from "
                 "Discovery evidence; user must-visit places are included; excluded types do not appear; every date "
                 "is represented; daily stop counts match the pace cap; arrival times leave room for measured travel "
-                "and visits; route distance and duration come only from route Tool records. Preserve unknown hours "
-                "as unknown and preserve all required user places."
+                "and visits; route distance and duration come only from route Tool records when travel_preference is walking. "
+                "When travel_preference is public_transport, driving, or mixed and the route result explicitly says "
+                "unsupported_transport, the absence of route legs and estimates is expected and must not trigger another "
+                "Route Agent call. Preserve unknown hours as unknown and preserve all required user places."
             ),
             context={
                 "travel_request": request.model_dump(mode="json"),
+                "travel_preference": request.travel_preference,
                 "available_search_topics": [
                     {"id": topic, **data} for topic, data in available_topics.items()
                 ],
@@ -446,7 +449,11 @@ class AITripPlanningWorkflow:
                     },
                 },
                 "daily_stop_cap": {"relaxed": 3, "moderate": 4, "packed": 5}[request.pace],
-                "route_provider_support": "walking only",
+                "route_provider_support": (
+                    "walking only"
+                    if request.travel_preference == "walking"
+                    else "no configured real route Provider for this transport mode; preserve route_support=unsupported_transport and do not invent distance, duration, or geometry"
+                ),
             },
             allowed_agent_names={self.discovery_agent.name, RouteAgent.name},
             required_agent_names={self.discovery_agent.name, RouteAgent.name},
@@ -456,6 +463,7 @@ class AITripPlanningWorkflow:
             max_iterations=8,
             timeout_seconds=self.runtime.settings.super_agent_max_seconds,
             review_successful_actions_immediately=False,
+            finish_after_approved_action=True,
         )
         record = await self.runtime.orchestrator.run(
             task,

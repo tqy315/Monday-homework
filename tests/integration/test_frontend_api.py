@@ -378,8 +378,7 @@ def test_web_client_flow_search_plan_propose_inspect_and_accept_with_explicit_mo
         assert child_tool_events.count("tool_started") == len(result["workflow"]["tool_invocations"])
         assert child_tool_events.count("tool_completed") == len(result["workflow"]["tool_invocations"])
         assert event_types[agent_completed_index + 1:] == [
-            "critic_started", "critic_completed", "iteration_completed", "decision_started",
-            "decision_completed", "critic_started", "critic_completed", "loop_completed",
+            "critic_started", "critic_completed", "loop_completed",
         ]
         assert any(item["agent_name"] == "route_agent" for item in result["workflow"]["agent_invocations"])
         assert all(item["is_mock"] for item in result["workflow"]["agent_invocations"])
@@ -393,3 +392,53 @@ def test_web_client_flow_search_plan_propose_inspect_and_accept_with_explicit_mo
         assert accepted.status_code == 200, accepted.text
         assert accepted.json()["version_number"] == 2
         assert len(accepted.json()["stops"]) == 3
+
+
+def test_search_place_can_be_proposed_without_prior_discovery_row(migrated_database: Path) -> None:
+    app = create_app(_settings(migrated_database))
+    app.state.agent_runtime.places_provider = ExplicitMockPlacesProvider()
+    app.state.agent_runtime.routing_provider = ExplicitMockRoutingProvider()
+    loop_llm = ExplicitMockLoopLLM()
+    app.state.agent_runtime.orchestrator.tool_agent.provider = loop_llm
+    app.state.agent_runtime.orchestrator.critic_agent.provider = loop_llm
+    with TestClient(app) as client:
+        search = client.post("/api/v1/places/search", json={
+            "keywords": "搜索后加入候选",
+            "city_id": "changsha",
+            "city_name": "长沙",
+            "limit": 10,
+        })
+        ids = [item["place"]["id"] for item in search.json()["places"]]
+        exploration = client.post("/api/v1/explorations", json={
+            "owner_id": "proposal-search-test",
+            "city_id": "changsha",
+            "mode": "teacher_demo",
+            "demo_start_location": {
+                "longitude": 112.9,
+                "latitude": 28.2,
+                "coordinate_system": "WGS84",
+            },
+        }).json()
+        session_id = exploration["session_id"]
+        created = client.post("/api/v1/itineraries", json={
+            "owner_id": "proposal-search-test",
+            "city_id": "changsha",
+            "title": "搜索候选测试",
+            "selected_place_ids": ids[:2],
+            "travel_mode": "walking",
+            "exploration_id": session_id,
+        })
+        assert created.status_code == 201, created.text
+        active = created.json()
+        proposal = client.post(
+            f"/api/v1/itineraries/{active['itinerary_id']}/places/{ids[2]}/proposal",
+            json={
+                "actor_id": "proposal-search-test",
+                "expected_revision": active["state_revision"],
+                "exploration_id": session_id,
+            },
+        )
+        assert proposal.status_code == 200, proposal.text
+        assert proposal.json()["candidate"]["status"] == "candidate"
+        discoveries = client.get(f"/api/v1/explorations/{session_id}/discoveries").json()
+        assert ids[2] in {item["place"]["id"] for item in discoveries}

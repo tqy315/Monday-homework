@@ -134,6 +134,11 @@ function Workspace() {
       const message = error instanceof ApiError
         ? friendlyApiError(error)
         : "操作失败，请稍后重试。";
+      if (error instanceof ApiError && error.code === "itinerary_conflict") {
+        await refresh().catch(() => undefined);
+        setNotice("页面版本较旧，已加载最新行程。请检查待确认候选后再操作。");
+        return null;
+      }
       setNotice(
         message,
       );
@@ -151,7 +156,7 @@ function Workspace() {
       setDiscoveries(found);
       setTrail(points);
       const snapshotItineraryId = workflow?.workflow.snapshot_itinerary_id;
-      const itineraryId = fresh.itinerary_id || (
+      const itineraryId = fresh.itinerary_id || itinerary?.itinerary_id || (
         workflowSource === "restored" && typeof snapshotItineraryId === "string"
           ? snapshotItineraryId
           : null

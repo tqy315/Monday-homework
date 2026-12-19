@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
 from city_quest.db.session import get_db_session
-from city_quest.domain.itinerary import InitialItineraryInput, ItinerarySnapshot, ItineraryWorkflowResult
+from city_quest.domain.itinerary import InitialItineraryInput, ItinerarySnapshot, ItineraryStatus, ItineraryWorkflowResult
 from city_quest.domain.itinerary_modification import (
     AIItineraryRevisionRequest,
     ManualItineraryRevisionRequest,
@@ -69,6 +69,7 @@ async def create_ai_itinerary_revision(
         expected_revision=body.expected_revision,
         base_version_number=body.base_version_number,
         instruction=body.instruction,
+        exploration_id=body.exploration_id,
         request_id=correlation_id,
         correlation_id=correlation_id,
     )
@@ -89,6 +90,7 @@ async def create_manual_itinerary_revision(
         exploration_id=body.exploration_id,
         request_id=correlation_id,
         correlation_id=correlation_id,
+        visited_place_ids=body.visited_place_ids,
     )
 
 
@@ -129,8 +131,6 @@ async def propose_place(
     session: DbSession,
 ):
     correlation_id = getattr(request.state, "request_id", None) or "itinerary-place-proposal"
-    if body.exploration_id:
-        ItineraryService(session).select_discovered_place(body.exploration_id, place_id)
     workflow = request.app.state.agent_runtime.build_itinerary_workflow(session)
     return await workflow.propose_addition(
         itinerary_id,
@@ -163,4 +163,18 @@ def reject_itinerary_candidate(
     return ItineraryService(session).reject(
         itinerary_id, actor_id=body.actor_id,
         expected_revision=body.expected_revision, note=body.note,
+    )
+
+
+@router.post("/{itinerary_id}/archive", response_model=ItinerarySnapshot)
+def archive_itinerary(
+    itinerary_id: str,
+    body: ItineraryConfirmationRequest,
+    session: DbSession,
+) -> ItinerarySnapshot:
+    """End the current itinerary while retaining its history and route evidence."""
+    return ItineraryService(session).transition_itinerary(
+        itinerary_id,
+        ItineraryStatus.ARCHIVED,
+        expected_revision=body.expected_revision,
     )

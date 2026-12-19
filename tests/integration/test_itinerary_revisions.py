@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -20,6 +21,7 @@ from city_quest.main import create_app
 from city_quest.providers.contracts import Coordinates, RouteResponse, RouteStep
 from city_quest.providers.contracts import NearbyPlacesResponse, PlaceResult, PlaceSearchRequest
 from city_quest.agents.discovery import DiscoveryAgentOutput
+from city_quest.agents.itinerary_modifications import ItineraryRevisionWorkflow
 from city_quest.providers.contracts import LLMCallRecord, LLMGenerationResult
 from city_quest.providers.llm.base import ResponseT
 from city_quest.services.itineraries import ItineraryService
@@ -253,6 +255,60 @@ def _day(place_ids: list[str], date_value="2027-08-01") -> list[PlannedDayInput]
             "notes": "用户手动安排",
         } for index, place_id in enumerate(place_ids)],
     )]
+
+
+def test_ai_revision_normalizes_discovery_query_shapes_and_uses_structured_keyword():
+    assert ItineraryRevisionWorkflow._discovery_keywords(
+        {"destination": "长沙", "query": ["洋湖公园"]},
+        {"search_keywords": "洋湖公园"},
+    ) == "洋湖公园"
+    assert ItineraryRevisionWorkflow._discovery_keywords(
+        {"query": ["洋湖公园"]},
+        {},
+    ) == "洋湖公园"
+
+
+def test_ai_revision_resolves_only_explicitly_named_removal_targets():
+    stops = [
+        SimpleNamespace(place_id="museum-id", place_name="湖南省地质博物馆"),
+        SimpleNamespace(place_id="park-id", place_name="洋湖公园"),
+    ]
+    assert ItineraryRevisionWorkflow._explicitly_requested_removal_ids(
+        "把第二天的湖南省地质博物馆替换为洋湖公园", stops,
+    ) == {"museum-id"}
+    assert ItineraryRevisionWorkflow._explicitly_requested_removal_ids(
+        "保留湖南省地质博物馆并增加洋湖公园", stops,
+    ) == set()
+
+
+def test_ai_revision_restores_omitted_existing_dates_from_base_plan():
+    first_day = _day(["place-1"], "2027-08-01")[0]
+    second_day = _day(["place-2", "place-3"], "2027-08-02")[0]
+    normalized = ItineraryRevisionWorkflow._normalize_route_days(
+        [{
+            "date": "2027-08-02",
+            "stops": [{
+                "place_id": "place-2",
+                "arrival_time": "09:00",
+                "visit_duration_min": 45,
+                "notes": "替换目标",
+            }],
+        }],
+        [first_day, second_day],
+    )
+    assert [day.date.isoformat() for day in normalized] == ["2027-08-01", "2027-08-02"]
+    assert [stop.place_id for stop in normalized[0].stops] == ["place-1"]
+    assert [stop.place_id for stop in normalized[1].stops] == ["place-2"]
+
+
+def test_ai_revision_requires_provider_legs_only_for_walking_plans():
+    daily_plan = [{
+        "stops": [{"place_id": "place-1"}, {"place_id": "place-2"}],
+    }]
+    assert ItineraryRevisionWorkflow._expected_route_pairs(daily_plan, "walking") == [
+        ("place-1", "place-2"),
+    ]
+    assert ItineraryRevisionWorkflow._expected_route_pairs(daily_plan, "public_transport") == []
 
 
 def test_manual_revision_adds_reorders_and_waits_for_acceptance(migrated_database):
